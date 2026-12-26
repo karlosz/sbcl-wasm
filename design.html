@@ -1,0 +1,4253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SBCL on WebAssembly</title>
+<meta name="generator" content="Org Mode" />
+<link rel="stylesheet" href="design.css">
+</head>
+<body>
+<div id="content" class="content">
+<h1 class="title">SBCL on WebAssembly</h1>
+<div id="table-of-contents" role="doc-toc">
+<h2>Table of Contents</h2>
+<div id="text-table-of-contents" role="doc-toc">
+<ul>
+<li><a href="#summary">Summary</a></li>
+<li><a href="#goals">Goals and non-goals</a></li>
+<li><a href="#surface">What the port changes</a></li>
+<li><a href="#decisions">Main design decisions</a></li>
+<li><a href="#backend">Compiler backend</a>
+<ul>
+<li><a href="#registers">Registers</a></li>
+<li><a href="#instructions">Instructions in VOPs</a></li>
+<li><a href="#conditions">Conditions</a></li>
+<li><a href="#int64">Integers of 33 to 64 bits</a></li>
+<li><a href="#generic-arithmetic">Generic arithmetic</a></li>
+<li><a href="#vector-instructions">Vector instructions</a></li>
+<li><a href="#functions">The wasm functions of a component</a></li>
+<li><a href="#control-flow">Control flow in a function</a></li>
+<li><a href="#pseudo-pcs">Pseudo-PCs</a></li>
+<li><a href="#calls">Calls and returns</a></li>
+<li><a href="#call-stores">What a call stores in the callee's frame</a></li>
+<li><a href="#example">An example of calls</a></li>
+<li><a href="#names">The table of names</a></li>
+<li><a href="#stack-check">The stack check at a function's entry</a></li>
+<li><a href="#errors">Internal errors</a></li>
+<li><a href="#continuing">Continuing after an error</a></li>
+<li><a href="#debug-info">Debug information</a></li>
+<li><a href="#breakpoints">Breakpoints</a></li>
+<li><a href="#allocation">Allocation and foreign calls</a></li>
+</ul>
+</li>
+<li><a href="#code-objects">Code objects, fasl files and genesis</a>
+<ul>
+<li><a href="#layout">The layout of a code object</a></li>
+<li><a href="#linking">Linking</a></li>
+<li><a href="#modules">Code objects and modules</a></li>
+</ul>
+</li>
+<li><a href="#runtime">Runtime</a>
+<ul>
+<li><a href="#foreign-calls">Foreign calls</a></li>
+<li><a href="#io">Sockets, pipes and other processes</a></li>
+<li><a href="#gc">Garbage collection</a></li>
+<li><a href="#exhausted-stacks">Exhausted stacks</a></li>
+<li><a href="#heap-exhaustion">Running out of heap</a></li>
+<li><a href="#timers">Timers</a></li>
+<li><a href="#javascript">Calling JavaScript</a></li>
+<li><a href="#mcclim">McCLIM in the page</a></li>
+</ul>
+</li>
+<li><a href="#loading">Compiling and loading in the browser</a></li>
+<li><a href="#status">Status</a>
+<ul>
+<li><a href="#checked">What was checked</a></li>
+<li><a href="#suite">Regression suite</a></li>
+<li><a href="#measurements">Measurements</a></li>
+<li><a href="#wecl">Compared with WECL</a></li>
+<li><a href="#size">Size of the port</a></li>
+<li><a href="#building">Building and running it</a></li>
+<li><a href="#limits">Known limits</a></li>
+</ul>
+</li>
+<li><a href="#alternatives">Alternatives considered</a>
+<ul>
+<li><a href="#first-version">The first version: tail calls only</a></li>
+<li><a href="#variants">Variants that were tried</a></li>
+<li><a href="#hazards">Hazards of engines</a></li>
+</ul>
+</li>
+<li><a href="#open-designs">Designs that aren't built</a>
+<ul>
+<li><a href="#direct">Direct calls in the core</a></li>
+<li><a href="#linkage-space">Names without fdefns</a></li>
+<li><a href="#pc-fixups">Locations of the PCs in <code>fixups</code></a></li>
+<li><a href="#deep-recursion">Deep recursion</a></li>
+<li><a href="#interrupting">Interrupting a form in the page</a></li>
+<li><a href="#applications">Applications on pages of their own</a></li>
+<li><a href="#eight-bit-encodings">One set of routines for the eight-bit encodings</a></li>
+<li><a href="#zstd">A core compressed with zstd</a></li>
+<li><a href="#not-planned">Not planned</a></li>
+</ul>
+</li>
+<li><a href="#roadmap">Roadmap and open problems</a></li>
+</ul>
+</div>
+</div>
+<div id="outline-container-summary" class="outline-2">
+<h2 id="summary">Summary</h2>
+<div class="outline-text-2" id="text-summary">
+<p>
+SBCL runs in a browser as WebAssembly. The whole system, compiler included, is
+cross-compiled with a new <code>wasm</code> backend and runs on SBCL's own C runtime,
+which is compiled with Emscripten. Forms typed into
+<a href="https://karlosz.github.io/sbcl-wasm/">the page</a> are compiled to new wasm
+modules there.
+</p>
+
+<p>
+The structure is that of the other backends. IR1 is unchanged and IR2 nearly
+so; the port has VOPs of its own, and an assembler that emits wasm. Each entry
+point of a code component is a wasm function, and so is each function that the
+component calls locally. A Lisp call is a wasm call, but the callee also has a
+Lisp frame in linear memory, so GC, the debugger and multiple values work as on
+other platforms. For a non-local exit, each function returns a count of 0 until
+the target frame is reached.
+</p>
+
+<p>
+Under Node, the cold core compiles and loads PCL and the other warm files and
+saves a core, which the runtime starts as it does on any platform. That core
+gives the standard REPL and command line under Node, and CLOS, <code>describe</code>,
+<code>disassemble</code> and the debugger in the page too. It is 26.9 MB, or 8.6 MB after
+gzip, which is what the page downloads, and reaches a prompt in 0.1 to 0.2 s.
+<code>(fib 30)</code> takes 20 ms under Node, against 15 ms for native SBCL on the same
+machine.
+</p>
+
+<p>
+Under Node, sockets, other processes and most contribs work, and SLIME can
+connect to it. In the page, Lisp can use JavaScript's objects (see
+<a href="#javascript">Calling JavaScript</a>), and McCLIM shows its windows there (see <a href="#mcclim">McCLIM in the page</a>). What the
+page still lacks is a way to interrupt a form, which doesn't change the design
+(see <a href="#roadmap">Roadmap and open problems</a>).
+</p>
+</div>
+</div>
+<div id="outline-container-goals" class="outline-2">
+<h2 id="goals">Goals and non-goals</h2>
+<div class="outline-text-2" id="text-goals">
+<p>
+The port makes WebAssembly an ordinary SBCL target: <code>:wasm</code> is a backend
+beside <code>:arm64</code> and <code>:riscv</code>, built by the same cross-compiler, genesis and
+cold init.
+</p>
+
+<p>
+Goals of the port:
+</p>
+
+<ul class="org-ul">
+<li>SBCL's own compiler emits WebAssembly. IR1 is untouched and nearly all of
+IR2 (VOPs, lifetime analysis, pack) is kept, so type derivation, transforms
+and representation selection all carry over.</li>
+<li>SBCL's object representation is kept: 32-bit words, lowtags, widetags, a
+heap in linear memory. Genesis, the printer, the debugger and the garbage
+collector keep working on the data they expect.</li>
+<li><code>compile</code> and <code>load</code> work inside the browser: each new component becomes a
+small module, instantiated against the running image's memory and function
+tables.</li>
+<li>Only a browser is needed at run time. The runtime is SBCL's C runtime,
+compiled to WebAssembly when SBCL is built. Besides short functions in its C
+files, the only hand-written JavaScript in a page is 258 lines for calling
+JavaScript (see <a href="#javascript">Calling JavaScript</a>), 646 lines of scripts for the worker, the
+service worker and the page, and the page itself. Under Node there is also the
+code for sockets and processes (see <a href="#io">Sockets, pipes and other processes</a>).</li>
+</ul>
+
+<p>
+Non-goals:
+</p>
+
+<ul class="org-ul">
+<li>WasmGC objects. They would replace the object model that the rest of SBCL
+depends on (see <a href="#alternatives">Alternatives considered</a>).</li>
+<li>Threads and memory protection, and in a browser also signals, sockets and
+other processes, which a tab doesn't have.</li>
+</ul>
+</div>
+</div>
+<div id="outline-container-surface" class="outline-2">
+<h2 id="surface">What the port changes</h2>
+<div class="outline-text-2" id="text-surface">
+<p>
+Most of SBCL doesn't change. The port is a backend directory, about 150
+<code>#+wasm</code> conditionals in 30 shared Lisp files, a third of them in the
+debugger, a linking step in genesis, and the files <code>src/runtime/wasm-*</code> in the
+C runtime.
+</p>
+
+<dl class="org-dl">
+<dt>The host build of the cross-compiler</dt><dd>Nothing changes. The backend loads
+like any other (<code>src/compiler/wasm/</code>, <code>crossbuild-runner/backends/wasm/</code>).</dd>
+<dt>IR1</dt><dd>Nothing changes.</dd>
+<dt>IR2 conversion and VOP selection</dt><dd>A few small changes, such as polls at
+the heads of loops (<code>ir2tran.lisp</code>). The VOP set started as 32-bit RISC-V's.
+Calls, returns, non-local exits, allocation, foreign calls and error traps
+are rewritten (<code>call.lisp</code>, <code>nlx.lisp</code>, <code>c-call.lisp</code>, <code>macros.lisp</code>).</dd>
+<dt>Register allocation</dt><dd>Registers are wasm locals, at most 32 of a kind. They
+keep their values over a call, so pack restores few of them. It also makes
+each frame at least an eighth of what the function takes on the engine's
+stack (<code>vm.lisp</code>, <code>pack.lisp</code>).</dd>
+<dt>Assembler</dt><dd>The instruction layer emits wasm. One new pass divides a
+component into wasm functions and turns labels into blocks and loops
+(<code>insts.lisp</code>, <code>function.lisp</code>).</dd>
+<dt>Assembly routines</dt><dd>Rewritten: multiple-value return, variable tail call,
+<code>throw</code>, <code>unwind</code> and trampolines (<code>src/assembly/wasm/</code>).</dd>
+<dt>Fasl files</dt><dd>The same format, with two new fixup flavors (<code>dump.lisp</code>).</dd>
+<dt>Genesis</dt><dd>Gives each name that code calls an index, and writes the table of
+names and the C signatures (<code>genesis.lisp</code>).</dd>
+<dt>C runtime</dt><dd>The arch and OS files, the module linker, calls of Lisp by C,
+an interpreter for code with breakpoints, and sockets and processes under
+Node (<code>src/runtime/wasm-*</code>).</dd>
+<dt>Lisp side of the runtime</dt><dd>The arguments of internal errors, frames and
+breakpoints in the debugger, and a start that returns to the page instead of
+entering the REPL (<code>wasm-vm.lisp</code>, <code>wasm-debug.lisp</code>, <code>wasm-toplevel.lisp</code>,
+<code>debug-int.lisp</code>, <code>save.lisp</code>).</dd>
+<dt>Loading code in the image</dt><dd><code>sanctify-for-execution</code> links the new code
+object (<code>wasm-vm.lisp</code>, <code>core.lisp</code>).</dd>
+</dl>
+
+<p>
+The 32-bit RISC-V backend that the port started from has gaps: no
+<code>symbol-hash</code> VOPs for 32-bit words, no <code>fastrem-32</code> VOP and no splitting of
+64-bit foreign arguments. They are fixed in the wasm copy.
+</p>
+</div>
+</div>
+<div id="outline-container-decisions" class="outline-2">
+<h2 id="decisions">Main design decisions</h2>
+<div class="outline-text-2" id="text-decisions">
+<p>
+Registers are wasm locals, and VOPs write expressions of wasm's instructions,
+which take their operands from the operand stack. Frames are Lisp's own, kept
+in linear memory. The engine's call stack has only the return addresses and
+the locals of the callers.
+</p>
+
+<dl class="org-dl">
+<dt>Memory model</dt><dd>One linear memory holds static space, the dynamic heap, the
+control stack, the binding stack, the alien stack and the card table.
+Objects keep SBCL's 32-bit layout, so the port resembles the existing 32-bit
+ports more than any new design would.</dd>
+<dt>One wasm function for each function that is called</dt><dd>The compiler assembles
+a component as a unit, as on other platforms, and then divides its blocks
+into wasm functions. An entry point is a simple-fun, which any code can
+call, so all entry points have the same type. A local function is one that
+only its own component calls. Its type has parameters for just the registers
+that it needs (see <a href="#functions">The wasm functions of a component</a>).</dd>
+<dt>Pseudo-PCs</dt><dd>Wasm code has no addresses. Where other platforms store the
+address of an instruction, this one stores a number that has the code object
+and the place in it (see <a href="#pseudo-pcs">Pseudo-PCs</a>).</dd>
+<dt>A call is a wasm call</dt><dd>A full call is a <code>call_indirect</code> with five
+parameters, through a table with a slot for each function name, or for a
+function object through the table of all code. It returns the first value
+and the number of values. The others are left in memory where the callee had
+its frame. A tail call is a <code>return_call_indirect</code>. A local call is a direct
+call (see <a href="#calls">Calls and returns</a>).</dd>
+<dt>The Lisp frame stays</dt><dd>Before a call, the PC that it returns to is stored
+in the callee's frame, and the caller's frame pointer too if it can't be
+computed from the callee's. The engine doesn't need them to return, but the
+debugger and GC need them to find the callers.</dd>
+<dt>Registers</dt><dd>TNs in registers are wasm locals, which keep their values
+across a call. Pack still saves the live ones in the frame, because the
+debugger and GC read them there. They are restored after the call only if
+the arguments of a local call have overwritten them, or with <code>debug</code> 2 or
+more, so that the debugger can set variables.</dd>
+<dt>A non-local exit returns through the callers</dt><dd><code>throw</code> and <code>unwind</code> find
+the block on the control stack, store the target in memory cells at fixed
+addresses, and return with a count of 0, which no other full call returns.
+The caller tests the count after each call. If it is 0 and the target is
+another frame, the caller returns 0 as well. If the target is its own frame,
+it goes on at the block's PC. If there are C functions in between, the exit
+is thrown past them as a wasm exception, because C functions don't test for
+it.</dd>
+<dt>GC finds all roots</dt><dd>Frames and bindings are in linear memory. Every value
+that a function needs after a call is also in its frame, and before a GC the
+running function saves its registers on the control stack. Objects that the
+control stack refers to are pinned, so the locals stay valid. No stack maps
+or shadow stack are needed.</dd>
+<dt>Code objects hold wasm</dt><dd>The instructions of a code object are the bodies
+of its wasm functions, so a core file is self-contained: the runtime makes a
+module from the code objects in it. The engine gets the same bytes, after
+the runtime has set some constants in them (see <a href="#linking">Linking</a>). Code doesn't
+move once it is instantiated.</dd>
+</dl>
+</div>
+</div>
+<div id="outline-container-backend" class="outline-2">
+<h2 id="backend">Compiler backend</h2>
+<div class="outline-text-2" id="text-backend">
+<p>
+The backend keeps IR1 and nearly all of IR2 and changes the layer below them:
+VOPs emit wasm instructions, and registers are wasm locals.
+</p>
+</div>
+<div id="outline-container-registers" class="outline-3">
+<h3 id="registers">Registers</h3>
+<div class="outline-text-3" id="text-registers">
+<p>
+Each register is a wasm local, and the TN offset is the register's number. A
+function declares only the locals that it uses, numbered without gaps after
+its parameters. The parameters of an entry point are the first five registers.
+Those of a local function are <code>cfp</code> and the other registers that are live at
+its start, float registers too.
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-right">
+
+<col  class="org-left">
+
+<col  class="org-left">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-right">Number</th>
+<th scope="col" class="org-left">Register</th>
+<th scope="col" class="org-left">Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-right">0 to 2</td>
+<td class="org-left"><code>a0</code> to <code>a2</code></td>
+<td class="org-left">arguments</td>
+</tr>
+
+<tr>
+<td class="org-right">3</td>
+<td class="org-left"><code>cfp</code></td>
+<td class="org-left">control frame pointer</td>
+</tr>
+
+<tr>
+<td class="org-right">4</td>
+<td class="org-left"><code>nargs</code></td>
+<td class="org-left">number of arguments, or of values after a call</td>
+</tr>
+
+<tr>
+<td class="org-right">5</td>
+<td class="org-left"><code>csp</code></td>
+<td class="org-left">control stack pointer</td>
+</tr>
+
+<tr>
+<td class="org-right">6</td>
+<td class="org-left"><code>l6</code></td>
+<td class="org-left">descriptor register</td>
+</tr>
+
+<tr>
+<td class="org-right">7</td>
+<td class="org-left"><code>ocfp</code></td>
+<td class="org-left">descriptor register; the values in a non-local exit</td>
+</tr>
+
+<tr>
+<td class="org-right">8 to 13</td>
+<td class="org-left"><code>l0</code> to <code>l5</code></td>
+<td class="org-left">descriptor registers</td>
+</tr>
+
+<tr>
+<td class="org-right">14 to 20</td>
+<td class="org-left"><code>nl0</code> to <code>nl6</code></td>
+<td class="org-left">non-descriptor registers</td>
+</tr>
+
+<tr>
+<td class="org-right">21, 22</td>
+<td class="org-left"><code>cfunc</code>, <code>tmp</code></td>
+<td class="org-left">scratch</td>
+</tr>
+
+<tr>
+<td class="org-right">23</td>
+<td class="org-left"><code>test</code></td>
+<td class="org-left">the value of the last test (see <a href="#conditions">Conditions</a>)</td>
+</tr>
+
+<tr>
+<td class="org-right">24</td>
+<td class="org-left"><code>lpc</code></td>
+<td class="org-left">the case to go to in a dispatch (see <a href="#control-flow">Control flow in a function</a>)</td>
+</tr>
+
+<tr>
+<td class="org-right">&#xa0;</td>
+<td class="org-left">16 each of <code>f32</code>, <code>f64</code>, <code>i64</code></td>
+<td class="org-left">floats and 64-bit integers (see <a href="#int64">Integers of 33 to 64 bits</a>)</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+<code>zero</code>, <code>null</code> and <code>code</code> are constants. A function that reads <code>code</code> has a
+local for it, which it sets at its start to the address of its code object.
+The function that is called isn't in a register: a caller of a function object
+stores it in a word of memory at a fixed address, and a closure loads itself
+from there. Local calls have no special registers at all.
+</p>
+
+<p>
+Argument n above 2 is in frame slot n. Slot 0 is for the old frame pointer and
+slot 1 for the return PC.
+</p>
+
+<p>
+There is no number stack. GC scans the control stack conservatively, so
+unboxed values that are live over a call are saved in the frame there, as on
+x86 (see <a href="#gc">Garbage collection</a>).
+</p>
+</div>
+</div>
+<div id="outline-container-instructions" class="outline-3">
+<h3 id="instructions">Instructions in VOPs</h3>
+<div class="outline-text-3" id="text-instructions">
+<p>
+A wasm instruction takes its operands from the operand stack, and what
+computes them comes before it. So VOPs write expressions. An instruction that
+yields a value is a function in the generator, whose arguments are TNs,
+constants, fixups or other such instructions. <code>inst</code> takes the ones that don't
+yield a value. This is <code>CAR</code> of a list, and the addition of two words with a
+carry:
+</p>
+
+<div class="org-src-container">
+<pre class="src src-lisp">(inst local.set value (i32.load object (- list-pointer-lowtag)))
+
+(inst local.set result
+      (i32.add (i32.add a b) (i32.shr_u c n-fixnum-tag-bits)))
+</pre>
+</div>
+
+<p>
+A TN stands for the <code>local.get</code> of its register, or for a load if it is on the
+stack. The functions return nodes of a tree (<code>function.lisp</code>), and <code>inst</code> adds
+the finished tree to the basic block, so a VOP needs no temporaries for what is
+only used once.
+</p>
+
+<p>
+Some things have no instruction of their own, but are done by one of
+<code>function.lisp</code>'s constructs or by several instructions, and are written with
+<code>inst</code> too: <code>lisp-call</code>, <code>local-call</code>, <code>allocate</code>, <code>poll</code>, <code>check-stack</code> and
+<code>internal-error</code>, for example.
+</p>
+
+<p>
+Most instructions take constants as well as registers. So an operand of a VOP
+can have the storage classes <code>immediate</code> and <code>zero</code>, or <code>constant</code> for an
+object that is loaded from the code object, and one VOP is enough for <code>x + y</code>
+and <code>x + 5</code>. On other platforms these are two, because their instructions only
+have room for small constants. Arguments of calls can also be on the stack, as
+they are only copied.
+</p>
+
+<p>
+A few functions simplify what they are given:
+</p>
+
+<ul class="org-ul">
+<li>wasm's offsets are unsigned, but the first word of an object is before the
+address that a tagged pointer holds. For a negative offset, a load or store
+adds it to the address.</li>
+<li><code>null</code> is a constant, so a load at an offset from it has a constant address.</li>
+<li>Additions, shifts and logical operations with constants are combined.</li>
+</ul>
+
+<p>
+wasm has no flags for carry or overflow. A sum of two words with a carry is an
+addition of 64-bit integers, and so is the test whether the sum of two
+fixnums is a fixnum: it is one if extending its low word gives the same number
+again.
+</p>
+</div>
+</div>
+<div id="outline-container-conditions" class="outline-3">
+<h3 id="conditions">Conditions</h3>
+<div class="outline-text-3" id="text-conditions">
+<p>
+wasm has no condition codes. A comparison is an instruction that yields 1 or
+0, and <code>br_if</code>, <code>if</code> and <code>select</code> take any word, where all but 0 is true.
+</p>
+
+<p>
+There are two kinds of conditional VOPs, as on x86-64 and arm64:
+</p>
+
+<ul class="org-ul">
+<li>One that makes a single test is <code>(:conditional :test)</code>. It assigns the value
+of the test to <code>test-tn</code>, a register that is used for nothing else and
+stands in for the condition codes. The next VOP uses it: <code>branch-if</code>, which
+is a <code>br_if</code>, or one of the <code>move-if</code> VOPs, which are a <code>select</code>. IR2 emits
+the latter for an <code>IF</code> that only chooses between two values, and for a test
+whose value is needed as <code>T</code> or <code>NIL</code>.</li>
+<li>One that needs several branches gets the label and <code>not-p</code>, like <code>consp</code>,
+which tests for <code>NIL</code> and for the lowtag.</li>
+</ul>
+
+<p>
+This is <code>&lt;</code> on fixnums:
+</p>
+
+<div class="org-src-container">
+<pre class="src src-lisp">(inst local.set test-tn (i32.lt_s x y))
+</pre>
+</div>
+
+<p>
+The assembler moves the comparison to its use, as it does with other values
+(see <a href="#control-flow">Control flow in a function</a>), so <code>test</code> hardly ever becomes a real local. Then it
+simplifies the test of a branch. A negated comparison of integers becomes the
+opposite one. A negated comparison of floats has to stay so, with an
+<code>i32.eqz</code>, because both <code>&lt;</code> and <code>&gt;=</code> are false for a NaN. For <code>i32.ne</code> the
+branch gets an <code>i32.xor</code>, or just the word if it is compared with 0: V8 takes
+<code>i32.ne</code> for a negated <code>i32.eq</code>, and puts the code at the target of such a
+branch right after it.
+</p>
+</div>
+</div>
+<div id="outline-container-int64" class="outline-3">
+<h3 id="int64">Integers of 33 to 64 bits</h3>
+<div class="outline-text-3" id="text-int64">
+<p>
+On other 32-bit platforms these are always bignums. Here they can be in <code>i64</code>
+locals, like the integers of two words that arm64 and x86-64 have in pairs of
+registers. The transforms for those apply here too: they ask
+<code>double-word-sized-type-p</code>, which is true for 64 bits on wasm and for 128 on
+the others.
+</p>
+
+<p>
+The storage classes are <code>signed-64-reg</code> and <code>unsigned-64-reg</code>. They are in the
+storage base of the float registers, so each register of it stands for three
+locals: an <code>f32</code>, an <code>f64</code> and an <code>i64</code>. On the stack they take two words, and
+constants that don't fit in a word are <code>immediate-64</code>. Local functions can
+have them as parameters, and C functions get and return them as they are.
+</p>
+
+<p>
+One VOP does each operation, as a word is made longer by one instruction:
+arithmetic, logical operations, shifts, comparisons, type tests and conversions
+to floats. Modular arithmetic of 64 bits is there too. A division tests for 0
+and -1 first, because wasm's division traps and Lisp can't handle a trap. A
+move to a descriptor register tests for a fixnum, and otherwise calls a
+function that makes the bignum (see <a href="#allocation">Allocation and foreign calls</a>).
+</p>
+
+<p>
+The loops over the digits of bignums use the same instructions: two digits and
+a carry are added or multiplied as 64-bit integers. A product of two bignums
+takes four digits of the shorter one at a time. Each of the four has its own
+carry, so a multiplication doesn't wait for the one before it. A division
+subtracts a multiple of the divisor by adding the products of the complements
+of its digits, which needs one carry instead of two.
+</p>
+
+<p>
+The order of the additions matters in these loops. V8 makes one arm64
+instruction, <code>madd</code>, of a product and the first addition. If that adds the
+carry, each digit waits for the multiplication of the one before. So the carry
+is added last.
+</p>
+</div>
+</div>
+<div id="outline-container-generic-arithmetic" class="outline-3">
+<h3 id="generic-arithmetic">Generic arithmetic</h3>
+<div class="outline-text-3" id="text-generic-arithmetic">
+<p>
+<code>+</code>, <code>-</code>, <code>*</code>, <code>&lt;</code>, <code>&gt;</code> and <code>=</code> of numbers whose type isn't known call a
+function that every module has. x86-64 and arm64 have assembly routines for
+this.
+</p>
+
+<dl class="org-dl">
+<dt>Fast case</dt><dd>The function returns the result if both arguments are fixnums,
+and the result too. V8 inlines it where the code is hot. A sum in a loop then
+takes 1.7 ns, and 3.0 ns if it is a full call of <code>two-arg-+</code>.</dd>
+<dt>Slow case</dt><dd>The call passes the return PC and the stack pointer as well.
+The function stores what a full call stores in the callee's frame (see
+<a href="#call-stores">What a call stores in the callee's frame</a>), and makes a tail call of <code>two-arg-+</code> through the table of
+names. So the debugger and GC find a full call. The call site has its code
+location, saves live values and tests the count, as for any call.</dd>
+<dt>Comparisons</dt><dd>They return <code>T</code> or <code>NIL</code>, since the slow case is a tail call
+of <code>two-arg-&lt;</code> and the like.</dd>
+</dl>
+
+<p>
+The slow case costs about 0.6 ns more than a full call would. The VOPs have the
+policy <code>:safe</code>, as on other platforms, so they aren't used where speed is more
+important than safety and size.
+</p>
+</div>
+</div>
+<div id="outline-container-vector-instructions" class="outline-3">
+<h3 id="vector-instructions">Vector instructions</h3>
+<div class="outline-text-3" id="text-vector-instructions">
+<p>
+VOPs don't use wasm's 128-bit vectors. The functions for which arm64 and x86-64
+have vector instructions are written in C with Clang's intrinsics, in
+<code>wasm-arch.c</code>, and called as alien routines (<code>wasm-simd.lisp</code>):
+</p>
+
+<ul class="org-ul">
+<li><code>find</code> and <code>position</code> in strings and in vectors of 8 or 32 bits;</li>
+<li>the comparison of strings with the same element type;</li>
+<li><code>string-upcase</code> and the like;</li>
+<li><code>reverse</code> and <code>nreverse</code> of vectors with elements of 8 or 32 bits;</li>
+<li>the conversion between ASCII and strings, for files in UTF-8.</li>
+</ul>
+
+<p>
+Those that change or convert characters stop at the first one that isn't ASCII,
+and Lisp does the rest.
+</p>
+
+<p>
+The call takes about 2 ns, so for a few elements this is no faster than a loop.
+<code>position</code> in a string of 1,000 characters takes 0.15 ns for each, and 0.6 ns
+with a loop.
+</p>
+</div>
+</div>
+<div id="outline-container-functions" class="outline-3">
+<h3 id="functions">The wasm functions of a component</h3>
+<div class="outline-text-3" id="text-functions">
+<p>
+The assembler gets a component as a unit, as on other platforms. A pass at the
+start of <code>assemble-sections</code> builds its basic blocks and the dominator tree,
+and divides the blocks into wasm functions. A function starts at
+</p>
+
+<ul class="org-ul">
+<li>each entry point, which is a simple-fun;</li>
+<li>each block that a local call goes to;</li>
+<li>each block that several of these functions jump to. An entry point for an
+optional argument goes on in the main function this way, and a local tail
+call is such a jump too.</li>
+</ul>
+
+<p>
+It has the blocks that its first block dominates and that aren't in another
+function. A jump to the start of another function is a <code>return_call</code> with the
+live registers, so it needs no frame.
+</p>
+
+<p>
+IR1 and IR2 don't know of this division. PCs and debug info count through the
+whole code object, and the arguments of a local call are where IR2 puts them
+on every platform.
+</p>
+
+<p>
+All entry points have one type, with the first five registers as parameters. A
+local function has a type of its own: its parameters are the registers that
+are live at its start. The compiler finds these after it has deleted dead
+assignments, so an argument that isn't used isn't passed, and neither is <code>csp</code>
+if the function can compute it from <code>cfp</code> and the size of the frame.
+</p>
+
+<p>
+The saved core has 25,687 functions in 19,972 code objects. 1,976 of them are
+local functions, with 3.6 parameters on average, and 932 are reentries, which
+belong to the stack check (see <a href="#stack-check">The stack check at a function's entry</a>).
+</p>
+</div>
+</div>
+<div id="outline-container-control-flow" class="outline-3">
+<h3 id="control-flow">Control flow in a function</h3>
+<div class="outline-text-3" id="text-control-flow">
+<p>
+Inside a function, the same pass finds the loops and emits wasm's <code>block</code>,
+<code>loop</code> and <code>if</code>. Most functions need nothing else. But no branch can go into
+the middle of a wasm function, or into a loop other than at its start. So a
+function that non-local exits come back to, or that has a loop with several
+entries, starts with a dispatch. For non-local exits it is this:
+</p>
+
+<pre class="example" id="orge0d08c5">
+loop $dispatch
+  try $exit                  ;; for exits past C
+    block $error             ;; only if there are errors
+      block ... block        ;; one per target
+        br_table lpc         ;; a few compares if that is shorter
+      end                    ;; the function's start
+      ...                    ;; after a call: br_if $exit if the count is 0
+                             ;; after an error call: br $error
+    end
+    br_if $exit if the count is 0, else return the results of the error call
+  catch
+  end                        ;; the end of $exit
+  return 0, 0 if the exit is to another frame
+  the cell for the target frame = 0
+  csp, ocfp, nargs = the cells that UNWIND set
+  lpc = the case in the cell for the PC
+  br $dispatch
+end
+</pre>
+
+<p>
+Here a <i>case</i> is the number of a place in the code (see <a href="#pseudo-pcs">Pseudo-PCs</a>).
+Other functions that make calls have a <code>block</code> around the body, and return 0,
+0 at its end. A call branches there if its count is 0.
+</p>
+
+<p>
+The pass also computes a value where it is used if it can, so most
+intermediate results are only on the operand stack and need no local. It
+doesn't move a computation past a store, a call or a change of a local if that
+would change the value.
+</p>
+
+<p>
+Instruction sizes don't depend on label positions, so the assembler needs no
+choosers.
+</p>
+</div>
+</div>
+<div id="outline-container-pseudo-pcs" class="outline-3">
+<h3 id="pseudo-pcs">Pseudo-PCs</h3>
+<div class="outline-text-3" id="text-pseudo-pcs">
+<p>
+The debugger and the collector have to know where in its code a frame is, and
+a non-local exit where to go on. On other platforms these are addresses in a
+code object. Wasm code has no addresses: the engine compiles a copy of it and
+doesn't tell where anything is. So the port numbers the places in the code
+that matter, and uses the numbers where other platforms have a PC. Such a
+number is called a pseudo-PC. It has two parts:
+</p>
+
+<ul class="org-ul">
+<li>The <i>slot</i> stands for the code object. Each function has a slot in the table
+of all code, through which function objects are called, so a code object has
+one slot, or several in a row. A PC has the first of them, unless its case is
+2048 or more. In the core, 17,843 of the 19,973 code objects have only one.</li>
+<li>The <i>case</i> stands for the place in the code object. The compiler numbers the
+places that need a PC from 0: the start of each function, both Lisp's and
+wasm's, the point that each call returns to, each error, and each block that
+a dispatch can go to, such as where a non-local exit comes in. One count
+goes through all the wasm functions of the code object. The start of a
+function and the return point just before it have different cases, so a PC
+belongs to one function.</li>
+</ul>
+
+<p>
+This is how they are in a word:
+</p>
+
+<pre class="example" id="orgc347dc6">
+ 31  30         20 19                    2 1  0
++---+-------------+-----------------------+----+
+| 0 | case | slot | 10 |
++---+-------------+-----------------------+----+
+
+#x2195AE is case 2 of the code object with the slot 25963
+</pre>
+
+<ul class="org-ul">
+<li>The low bits <code>10</code> aren't those of a fixnum or a pointer. So GC never takes a
+PC for an object, and it finds the PCs on the control stack by these bits.
+It needs them because a return PC can be the only reference to a code
+object.</li>
+<li>The case is in the high bits because it is a small number in most code. The
+constant for a PC then takes four bytes. With the slot there it would take
+five.</li>
+<li>There is room for 262,144 slots and 2,048 cases. A code object with more
+cases gets as many slots as they need, even if it has fewer simple-funs, and
+case 2048 is then case 0 of the second slot. Nothing in the core needs this.</li>
+<li>A PC can be negated, which doesn't change the low bits. That means that the
+frame has the caller's frame pointer as well (see <a href="#call-stores">What a call stores in the callee's frame</a>).</li>
+</ul>
+
+<p>
+These places have pseudo-PCs:
+</p>
+
+<ul class="org-ul">
+<li>slot 1 of each frame, for the point that the call returns to. The caller
+stores it there, as a constant;</li>
+<li>catch and unwind blocks, for the point where the exit comes in;</li>
+<li>the last argument of the call that signals an internal error. The runtime
+finds the data of the error by it;</li>
+<li>the last argument of <code>POLL</code>, for the start of the function (see
+<a href="#timers">Timers</a>). The runtime stores it in the frame that it makes for the poll;</li>
+<li>the word above the frame during a foreign call, for case 0. It only keeps
+the code object alive;</li>
+<li>the memory cell that says where a non-local exit goes.</li>
+</ul>
+
+<p>
+A simple-fun doesn't have one. It has its slot, where other platforms have its
+first instruction, since a call needs nothing more. Its self word has the
+simple-fun itself.
+</p>
+
+<p>
+<b>The debugger's form.</b> Before the debugger or the runtime computes with a PC,
+it converts that to <code>(slot &lt;&lt; 13) | (case &lt;&lt; 2)</code> (<code>unpack-pc</code> in Lisp,
+<code>unpack_pc</code> in C). This is a fixnum, and two PCs of a code object differ by
+their cases times 4. So <code>sb-di</code> can subtract the code object's first PC, as it
+subtracts the address of the code on other platforms, and look for the result
+in the debug info. The context of an internal error has its PC in this form
+too.
+</p>
+
+<p>
+<b>From a PC to the code.</b> The runtime has a table, <code>code_slots</code>, with the code
+object of each slot. A backtrace and the collector need no more, since the
+debug info has cases too. <code>disassemble</code>, breakpoints and the handling of
+errors also need the function and the place in its body. They find it by
+decoding the bodies. Each function has the case of its start in front of it.
+The return PC of a call is the constant in the store before the call. The PC
+of an error or a poll is the last argument, and a dispatch has the cases of
+its targets.
+</p>
+
+<p>
+<b>PCs and addresses.</b> A pseudo-PC never matches an address that <code>disassemble</code>
+prints. In <code>(defun by-name (x) (list (area x 3)))</code>, for example, the return PC
+of the call is <code>#x2160F2</code>, while the call itself is printed at <code>#x2DF5081</code>.
+That is where its bytes are in the heap. The engine runs its own copy, so this
+address is of no use to it.
+</p>
+
+<p>
+<b>Before the code is linked.</b> The compiler doesn't know the slots. In fasl
+files and cores the constants for PCs only have the cases, and the runtime
+adds the slots (see <a href="#linking">Linking</a>).
+</p>
+</div>
+</div>
+<div id="outline-container-calls" class="outline-3">
+<h3 id="calls">Calls and returns</h3>
+<div class="outline-text-3" id="text-calls">
+<p>
+All functions have two results: the first value, or <code>NIL</code> if there is none,
+and the number of values as a fixnum. If the callers of a local function know
+the number of values, its second result can be the second value instead.
+</p>
+
+<dl class="org-dl">
+<dt>Named call</dt><dd>Push the arguments, the address of the new frame and the
+number of arguments, and <code>call_indirect</code> through the table of names. The
+name's index in it is a constant.</dd>
+<dt><code>funcall</code></dt><dd>Store the function in the word of memory for closures. Load the
+simple-fun from it, then the slot from the simple-fun, and <code>call_indirect</code>
+through the table of all code.</dd>
+<dt>Tail call</dt><dd><code>return_call_indirect</code>. The frame is reused, so slots 0 and 1
+already hold the right values.</dd>
+<dt>Local call</dt><dd>A <code>call</code> of the callee's wasm function. The address of the new
+frame and the registers that have the arguments are its parameters, floats
+too. As on other platforms, arguments for which there is no register are
+stored in the callee's frame. A local tail call is a <code>return_call</code>, or a
+branch if the callee's code is in the same wasm function.</dd>
+<dt>Return</dt><dd>A wasm <code>return</code> of the first value and the count. The other values
+are at the start of the callee's frame, which is where the caller's stack
+pointer was. The count is 1, which isn't a fixnum, if there are no values,
+because 0 means a non-local exit.</dd>
+<dt>Non-local exit</dt><dd><code>throw</code> and <code>unwind</code> are assembly routines that find the
+block, set the memory cells and return a count of 0. After each call, two
+instructions test the count and branch to the end of the function if it
+is 0. The second result of a local call can be a value, and so can be 0, so
+there the caller also tests the memory cell for the target frame.</dd>
+</dl>
+</div>
+</div>
+<div id="outline-container-call-stores" class="outline-3">
+<h3 id="call-stores">What a call stores in the callee's frame</h3>
+<div class="outline-text-3" id="text-call-stores">
+<p>
+The first two words of a frame are for the caller's frame pointer and the PC
+that the call returns to. The debugger and GC go from frame to frame by them,
+so no function needs to record where it saves anything.
+</p>
+
+<p>
+Most calls store only the return PC. If the caller's stack pointer never
+moves, the callee's frame starts at the caller's frame pointer plus the size
+of its frame, which is the same for the whole code object and is at the start
+of its text. So the caller's frame pointer can be computed from the callee's
+and the return PC. A call stores both words, and negates the PC to say so, in
+these cases:
+</p>
+
+<ul class="org-ul">
+<li>The function has moved its stack pointer, for dynamic extent, unknown
+values, <code>&amp;rest</code> or <code>&amp;more</code> arguments. A data flow analysis over the blocks
+finds these calls.</li>
+<li>A local function returns values through the caller's frame pointer, and some
+call of the code object has to store it. Then all of them do.</li>
+<li>The frame has more than 127 words, because the size has seven bits in the
+text. Then all calls of the code object store both words, too.</li>
+<li>The runtime or an assembly routine made the frame, which then doesn't start
+at the end of the caller's.</li>
+</ul>
+
+<p>
+<code>caller_of</code> in the runtime finds the caller of a frame in this way, for the
+debugger too.
+</p>
+
+<p>
+The compiler writes the store before each call. In the core there are 68,071
+of them, 683 KB of code and about 120 KB of the download, and calls would be 5
+to 10% faster without them. 11,452 of the calls store the frame pointer as
+well. The alternatives are under <a href="#variants">Variants that were tried</a>.
+</p>
+</div>
+</div>
+<div id="outline-container-example" class="outline-3">
+<h3 id="example">An example of calls</h3>
+<div class="outline-text-3" id="text-example">
+<p>
+Two functions are compiled as a block, and their callers are in another file:
+</p>
+
+<pre class="example" id="org3af889d">
+;; block.lisp, compiled with :block-compile :specified
+(declaim (start-block))
+(defun area (w h) (* w h))
+(defun volume (w h d) (* (area w h) d))
+(declaim (end-block))
+
+;; caller.lisp
+(defun call-area () (list (area 2 3)))
+(defun call-volume () (list (volume 2 3 4)))
+(defun call-object (f) (declare (function f)) (list (funcall f 2 3 4)))
+</pre>
+
+<p>
+The block becomes one code object with three wasm functions: the entry point
+of <code>volume</code>, which also has the body of <code>volume</code>, the entry point of <code>area</code>,
+and the local function <code>area</code>. The indices, slots and PCs below are from one
+session.
+</p>
+
+<p>
+<b>The tables of functions.</b> There are five. All modules import the first four,
+and those that have trampolines the fifth too. The second operand of
+<code>call_indirect</code> is the number of the table:
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-left">
+
+<col  class="org-left">
+
+<col  class="org-left">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">Table</th>
+<th scope="col" class="org-left">Indexed by</th>
+<th scope="col" class="org-left">Holds</th>
+<th scope="col" class="org-left">Used for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left">0, names</td>
+<td class="org-left">Index of a name</td>
+<td class="org-left">What a call of that name enters. It has 32,768 slots and can't grow</td>
+<td class="org-left">Calls by name</td>
+</tr>
+
+<tr>
+<td class="org-left">1, C functions</td>
+<td class="org-left">C function pointer</td>
+<td class="org-left">Emscripten's own table</td>
+<td class="org-left">Foreign calls</td>
+</tr>
+
+<tr>
+<td class="org-left">2, code</td>
+<td class="org-left">Slot of a function</td>
+<td class="org-left">Each entry point and reentry</td>
+<td class="org-left">Calls of function objects</td>
+</tr>
+
+<tr>
+<td class="org-left">3, more names</td>
+<td class="org-left">Index of a name, from 32,768 on</td>
+<td class="org-left">The same as table 0, but it can grow</td>
+<td class="org-left">Calls of those names</td>
+</tr>
+
+<tr>
+<td class="org-left">4, trampolines</td>
+<td class="org-left">Index of a name</td>
+<td class="org-left">The trampoline of each name, see below</td>
+<td class="org-left">Only the runtime uses it, to fill tables 0 and 3</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+<b>Trampolines.</b> A slot of table 0 holds the definition itself if that is a
+simple-fun. If the name is undefined, or its definition is a closure or a
+generic function, the slot holds the name's trampoline. This is a wasm
+function that finds the definition through the fdefn and tail calls it, much as
+<code>closure-tramp</code> and <code>undefined-tramp</code> do on other platforms. The runtime makes
+one for each index and keeps them in table 4.
+</p>
+
+<p>
+When both files are loaded, the two names have these places:
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-right">
+
+<col  class="org-right">
+
+<col  class="org-left">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">Name</th>
+<th scope="col" class="org-right">Index</th>
+<th scope="col" class="org-right">Slot</th>
+<th scope="col" class="org-left">Its slot in table 0 holds</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left"><code>volume</code></td>
+<td class="org-right">6753</td>
+<td class="org-right">25702</td>
+<td class="org-left">The entry point of <code>volume</code>, as slot 25702 of table 2 does</td>
+</tr>
+
+<tr>
+<td class="org-left"><code>area</code></td>
+<td class="org-right">6752</td>
+<td class="org-right">25703</td>
+<td class="org-left">The entry point of <code>area</code>, as slot 25703 of table 2 does</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+<b>The functions of the block.</b> The entry point of <code>area</code> checks the number of
+arguments. Then it jumps to the local function, which <code>volume</code> calls too:
+</p>
+
+<pre class="example" id="org9362c84">
+LOCAL.GET NARGS
+I32.CONST 8                ; two arguments
+I32.XOR
+IF
+  LOCAL.GET A0
+  LOCAL.GET A1
+  LOCAL.GET A2
+  LOCAL.GET CFP
+  LOCAL.GET NARGS
+  I32.CONST 0              ; CSP: it doesn't check the stack
+  I32.CONST #x6467         ; its slot
+  RETURN_CALL 13           ; REENTER, which signals the error
+END
+LOCAL.GET CFP
+LOCAL.GET A1
+LOCAL.GET A0
+RETURN_CALL 46             ; local call of AREA
+</pre>
+
+<p>
+<code>REENTER</code> is a function of the runtime, which finds out what is wrong and
+signals the error (see <a href="#stack-check">The stack check at a function's entry</a>). This entry point only makes a tail
+call, so it doesn't check the stack.
+</p>
+
+<p>
+The local function has the parameters <code>CFP</code>, <code>OCFP</code> and <code>L0</code>, because the
+register allocator chose <code>OCFP</code> for <code>h</code> and <code>L0</code> for <code>w</code>. <code>volume</code> isn't
+called locally, so its body is in its entry point, after the check.
+</p>
+
+<p>
+<b>A local call.</b> <code>volume</code> calls the local function <code>area</code> directly, without a
+table:
+</p>
+
+<pre class="example" id="orgba66564">
+LOCAL.GET CSP              ; the new frame: CFP
+LOCAL.GET A1               ; OCFP
+LOCAL.GET A0               ; L0
+LOCAL.GET CFP
+I32.CONST #x21919A         ; return PC: slot 25702, case 2
+I32.STORE 32
+CALL 46                    ; local call of AREA
+I32.EQZ
+BR_IF L0                   ; a non-local exit
+</pre>
+
+<p>
+The callee can't see the caller's locals, so all that it needs is a parameter
+or in a frame. The compiler takes the registers that are live at the callee's
+start. The calling convention is that of IR2 on every platform: the caller
+moves the arguments to the passing locations, which are the registers of the
+callee's variables. So unboxed words and floats stay in registers. Known
+values come back in a similar way: the first two words are the results of the
+function, and the rest are at the start of the callee's frame.
+</p>
+
+<p>
+There is no number of arguments, because the compiler has checked it. 46 is
+the index of the function in its module, which the runtime sets.
+</p>
+
+<p>
+<b>A call by name.</b> This is the call in <code>call-volume</code>:
+</p>
+
+<pre class="example" id="org25fc466">
+I32.CONST 8                ; 2
+I32.CONST 12               ; 3
+I32.CONST 16               ; 4
+LOCAL.GET CSP              ; the new frame
+I32.CONST 12               ; NARGS: three arguments
+LOCAL.GET CFP
+I32.CONST #x2191AE         ; return PC
+I32.STORE 32
+I32.CONST #x1A61           ; VOLUME, index 6753
+CALL_INDIRECT 0, 0         ; full call
+I32.EQZ
+BR_IF L0                   ; a non-local exit
+</pre>
+
+<p>
+The slot holds the entry point of <code>volume</code>, so the call goes straight there.
+The call of <code>area</code> in <code>call-area</code> is the same with the index 6752.
+</p>
+
+<p>
+If <code>area</code> were a closure, its slot would hold the trampoline:
+</p>
+
+<pre class="example" id="orgd12aa4e">
+trampoline of 6752:
+  fdefn = element 6752 of *name-table*
+  f = the function of fdefn
+  if f is NIL
+    callee = fdefn, slot = the routine for undefined functions
+  else
+    callee = f
+    if f is a funcallable instance: callee = the function that it calls
+    slot = the slot of the simple-fun of callee
+  the word at 40 = callee
+  return_call_indirect through slot of table 2
+</pre>
+
+<p>
+It ends with a tail call, so it has no frame. If the name was defined as a
+simple-fun when its trampoline was made, as most names in the core are, the
+trampoline is shorter. It passes the arguments and its index to a function that
+does the same for all of these names.
+</p>
+
+<p>
+<b>A call of a function object.</b> <code>call-object</code> does the same as the end of
+a trampoline. This is its code:
+</p>
+
+<pre class="example" id="orga55ae14">
+I32.CONST 40
+LOCAL.GET A0               ; f
+I32.STORE 0                ; for a closure to find itself
+                           ; … the arguments and the new frame
+I32.CONST 12               ; three arguments
+LOCAL.GET A0
+I32.CONST -1
+I32.ADD
+I32.LOAD 0                 ; the simple-fun of f
+I32.LOAD 3                 ; its slot
+LOCAL.GET CFP
+I32.CONST #x3191B2         ; return PC
+I32.STORE 32
+CALL_INDIRECT 0, 2         ; full call
+</pre>
+
+<p>
+All closures of one <code>lambda</code> have the same slot, and the callee finds their
+values through the word at 40. If <code>f</code> isn't known to be a function, the code
+tests that first, and for a symbol it calls a routine that gets the symbol's
+function. <code>(funcall 'volume 2 3 4)</code> and <code>(funcall #'volume 2 3 4)</code> are calls
+by name.
+</p>
+
+<p>
+<b>Late binding.</b> Code can be loaded before the functions that it calls. In
+another session, <code>(defun by-name (x) (list (area x 3)))</code> is loaded when there
+is no <code>area</code>. The loader makes the fdefn, gives it an index, here 6752, and
+writes that into the call. From then on the code stays as it is, and only slot
+6752 of table 0 changes:
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-left">
+
+<col  class="org-left">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">Then</th>
+<th scope="col" class="org-left">The slot holds</th>
+<th scope="col" class="org-left"><code>(by-name 4)</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left"><code>area</code> has no definition</td>
+<td class="org-left">The trampoline</td>
+<td class="org-left">Undefined function error</td>
+</tr>
+
+<tr>
+<td class="org-left"><code>(defun area (w h) (* w h))</code></td>
+<td class="org-left">The function from slot 25708 of table 2</td>
+<td class="org-left"><code>(12)</code></td>
+</tr>
+
+<tr>
+<td class="org-left"><code>(defun area (w h) (+ w h))</code></td>
+<td class="org-left">The function from slot 25710</td>
+<td class="org-left"><code>(7)</code></td>
+</tr>
+
+<tr>
+<td class="org-left"><code>(setf (fdefinition 'area) …)</code> with a closure that also adds 10</td>
+<td class="org-left">The trampoline</td>
+<td class="org-left"><code>(17)</code></td>
+</tr>
+
+<tr>
+<td class="org-left">The same with a generic function that subtracts</td>
+<td class="org-left">The trampoline</td>
+<td class="org-left"><code>(1)</code></td>
+</tr>
+
+<tr>
+<td class="org-left"><code>(defun area (w h) (* w h))</code></td>
+<td class="org-left">The function from slot 25720</td>
+<td class="org-left"><code>(12)</code></td>
+</tr>
+
+<tr>
+<td class="org-left"><code>(trace area)</code></td>
+<td class="org-left">The trampoline</td>
+<td class="org-left">Prints the call, then <code>(12)</code></td>
+</tr>
+
+<tr>
+<td class="org-left"><code>(untrace area)</code></td>
+<td class="org-left">The function from slot 25720</td>
+<td class="org-left"><code>(12)</code></td>
+</tr>
+
+<tr>
+<td class="org-left"><code>(fmakunbound 'area)</code></td>
+<td class="org-left">The trampoline</td>
+<td class="org-left">Undefined function error</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+What stores a function in an fdefn also calls the runtime if the fdefn has an
+index. The runtime then copies the function from table 2 or 4 into the slot,
+so nothing is compiled for this.
+</p>
+
+<p>
+Local calls aren't bound late. If the <code>area</code> of the block is redefined to add,
+<code>(call-area)</code> returns <code>(5)</code> instead of <code>(6)</code>, but <code>(call-volume)</code> still
+returns <code>(24)</code>.
+</p>
+
+<p>
+<b>Fdefns and linkage tables.</b> This is how code calls <code>area</code> by name on three
+platforms:
+</p>
+
+<pre class="example" id="org8ffc173">
+;; arm64: through the fdefn
+LDR LEXENV, …              ; #&lt;FDEFN AREA&gt;, from the code's constants
+MOVZ NARGS, #4
+LDR LR, [LEXENV, #9]       ; its entry address
+MOV CFP, CSP
+BLR LR
+
+;; x86-64: through the linkage table
+CALL [the cell of AREA]
+
+;; wasm: through the table of names
+I32.CONST 6752
+CALL_INDIRECT 0, 0
+</pre>
+
+<dl class="org-dl">
+<dt>Fdefn (arm64 and most others)</dt><dd>The code has the fdefn in its constants. A
+definition goes into the fdefn, as the function and its entry address. For a
+closure that is the address of <code>closure-tramp</code>, which finds the closure
+through the fdefn, and for an undefined name that of <code>undefined-tramp</code>. A
+core contains the fdefns.</dd>
+<dt>Linkage table (x86-64, ppc64)</dt><dd>The code has the place of the name's cell.
+A definition goes into the symbol, or into an fdefn for names like
+<code>(setf f)</code>, and its entry address into the cell. For a closure or an
+undefined name the cell leads to a trampoline made for that. A core contains
+the table.</dd>
+<dt>Table of names (wasm)</dt><dd>The code has the name's index, and the fdefn in its
+constants. A definition goes into the fdefn, and the wasm function into the
+slot. For a closure or an undefined name the slot has the name's trampoline.
+A core contains the fdefns, from which the runtime fills the table when it
+starts.</dd>
+</dl>
+
+<p>
+The alien linkage table is for calls to C. As on other platforms, it is in
+memory and has a C function pointer for each foreign name. On wasm such a
+pointer is an index in table 1, so a foreign call loads it from the cell and
+does a <code>call_indirect</code> with C's type through that table.
+</p>
+</div>
+</div>
+<div id="outline-container-names" class="outline-3">
+<h3 id="names">The table of names</h3>
+<div class="outline-text-3" id="text-names">
+<p>
+Each name that compiled code calls has an index in a function table for names,
+and the index is a constant in the call. <code>:linkage-space</code> does the same on
+x86-64 and ppc64. Its table is memory with entry addresses, which GC follows
+and the core contains. A wasm table can only hold the engine's functions, so
+the runtime fills it when it starts.
+</p>
+
+<dl class="org-dl">
+<dt>Indices</dt><dd><code>*name-table*</code> is a weak vector with the fdefn for each index.
+The fdefn has its index in the word where other platforms have the entry
+address. Code still has the fdefns that it calls in its constants, so an
+index isn't used again while there is code that calls it. A name gets its
+index when the first code that calls it is loaded.</dd>
+<dt>Definitions</dt><dd>A slot has the function itself if the definition is a
+simple-fun, as for 6,077 of the 6,790 names that the core uses. For
+closures, generic functions and undefined names it has the name's
+trampoline, which calls the function of the fdefn as <code>funcall</code> does, or
+signals an undefined function error. Redefinition, <code>trace</code> and <code>fmakunbound</code>
+change the slot.</dd>
+<dt>Trampolines</dt><dd>There is one for every index, in the module of the core or in
+one for the next 256 names, which is made when the vector of names grows. A
+module for each would take about 35 KB of the engine's memory. Those that
+have the whole code take 97 or 98 bytes and the short ones 18 or 19. A
+generic function is called in 6.5 ns by the first kind, and in 6.9 ns by the
+second.</dd>
+<dt>Size</dt><dd>The table has 32,768 slots and can't grow. V8 then compiles its size
+as a constant, and calls by name take 5 to 9% less time. Names with a larger
+index have their functions in a second table, which can grow. What stores
+the index in a call also stores the number of the table.</dd>
+<dt>No checks of the type</dt><dd>At each <code>call_indirect</code> the engine checks the type
+of the function and whether the slot is empty. Neither is needed if the
+element type of the table is <code>(ref $lisp)</code>, a reference to a function of
+Lisp's type that can't be null, so the tables for Lisp have that type. Slots
+without a function hold one that traps. JavaScript can't make such a table,
+so a small module, <code>src/runtime/wasm/tables.wat</code>, makes and exports the
+tables, and all other modules import them. In V8, loops of calls take 0.88 to
+0.95 of the time with it. Firefox gains nothing and loses nothing.</dd>
+<dt>Breakpoints</dt><dd>When a breakpoint sends the slots of a code object to the
+interpreter, the slots of the names whose definitions are its simple-funs go
+there too.</dd>
+<dt>Saved cores</dt><dd>The indices are in the code and the fdefns and don't change.</dd>
+</dl>
+</div>
+</div>
+<div id="outline-container-stack-check" class="outline-3">
+<h3 id="stack-check">The stack check at a function's entry</h3>
+<div class="outline-text-3" id="text-stack-check">
+<p>
+When the stack is full or the runtime wants to poll, an entry point tail calls
+<code>REENTER</code>, a wasm function of the runtime, with its parameters, its stack
+pointer and its slot, and <code>REENTER</code> calls it again. A wrong number of
+arguments goes to the same call: if the stack isn't full, <code>REENTER</code> signals
+that error. So an entry point has one branch and one call for both. The core
+has 22,751 such checks.
+</p>
+
+<p>
+There are two exceptions. With <code>debug</code> 2 or more, a function with a maximum
+number of arguments checks that number separately, so that the error can be
+continued. And a function that calls nothing and allocates nothing doesn't
+check the stack if its frame has less than 64 words, since there is that much
+room past the limit. It passes 0 as the stack pointer if it is called with a
+wrong number of arguments.
+</p>
+
+<p>
+<code>REENTER</code> can only call functions with the type of an entry point, and a local
+function has parameters of its own. So the compiler adds another function for
+each local function with a check, its <i>reentry</i>. It has the type of an entry
+point and does nothing but tail call the local function. If the stack is full,
+the local function tail calls <code>REENTER</code> with its parameters in <code>A0</code> to <code>A2</code>
+and the slot of its reentry:
+</p>
+
+<pre class="example" id="org573f0be">
+;; g of (labels ((g (a b) (if (zerop a) (list b) (cons a (g (1- a) b))))) …),
+;; with the parameters CFP, L0 and L1
+I32.CONST 28
+I32.LOAD 0                 ; the limit of the stack
+LOCAL.GET CFP
+I32.CONST 32
+I32.ADD
+LOCAL.TEE CSP
+I32.LT_U
+IF
+  LOCAL.GET L0             ; A0
+  LOCAL.GET L1             ; A1
+  I32.CONST 0
+  LOCAL.GET CFP
+  I32.CONST 0
+  LOCAL.GET CSP
+  I32.CONST #x6464         ; the slot of the reentry
+  RETURN_CALL 13           ; REENTER
+END
+
+;; the reentry
+LOCAL.GET CFP
+LOCAL.GET A0
+LOCAL.GET A1
+RETURN_CALL 46             ; local call of G
+</pre>
+
+<p>
+If there are more than three parameters besides <code>CFP</code>, or floats, the function
+stores them on the control stack and passes their address in <code>A0</code>, and the
+reentry loads them from there.
+</p>
+
+<p>
+932 of the 1,976 local functions in the core have a check. Those that others
+only jump to have none: they go on in a frame that has been checked. Leaf
+functions with a small frame don't have one either. The caller of any other
+local function has just checked the stack, so the function has a check of its
+own only in two cases:
+</p>
+
+<ul class="org-ul">
+<li>It can call itself again, directly or through other local functions.</li>
+<li>It is called in a loop, where its check is also what polls. A non-local exit
+can close the loop, too, as in <code>(tagbody top (f (lambda () (go top))))</code>.</li>
+</ul>
+
+<p>
+The functions without a check can call each other, so their frames go past the
+limit. If they have 512 words or more in all, each function has a check.
+</p>
+
+<p>
+An entry point could have a check that returns into the function as well. But
+calls get about 30% slower with it even if it never runs, in <code>fib</code> and <code>tak</code>
+written by hand, because V8 has to save what is live.
+</p>
+</div>
+</div>
+<div id="outline-container-errors" class="outline-3">
+<h3 id="errors">Internal errors</h3>
+<div class="outline-text-3" id="text-errors">
+<p>
+Wasm has no trap that Lisp could continue from, so an internal error is a
+call. It may be slow, so the code only passes the values, and the runtime
+finds out the rest. This is the error for the <code>car</code> of something that isn't a
+list:
+</p>
+
+<pre class="example" id="orgdd9bf8c">
+LOCAL.GET A0             ; the value that the error names
+LOCAL.GET CFP
+I32.CONST #x3195AE       ; the PC of the error
+CALL 15                  ; ERROR1
+RETURN
+</pre>
+
+<p>
+There are twelve such functions, <code>ERROR0</code> to <code>ERROR11</code>, by the number of
+values.
+</p>
+
+<dl class="org-dl">
+<dt>Finding the error</dt><dd>After the function bodies, the code object has the same
+bytes for each error as follow a trap instruction on other platforms, in the
+order of the calls. The runtime finds them by the PC.</dd>
+<dt>Variables</dt><dd>Live variables that have no value in their save location are
+passed as further arguments, two bytes each. The runtime puts them in the
+registers that their locals stand for, where the debugger looks for them.
+Floats and values beyond the eleventh are stored by the code itself.</dd>
+<dt>The context</dt><dd>The runtime stores the registers as a context on the control
+stack, at the frame pointer plus the frame size. If something has been
+pushed above that, such as an object with dynamic extent, the code passes
+the stack pointer as well. For a wrong number of arguments the context goes
+after the arguments, because there is no frame yet. Then
+<code>call-internal-error</code> puts the context on the vector of interrupt contexts,
+as a signal handler does on other platforms, and calls <code>internal-error</code>.</dd>
+<dt>The called function</dt><dd>A closure can find a wrong number of arguments before
+it has loaded itself from memory. So the context has the function that was
+called, too, and <code>internal-error-tramp</code> stores it again before the closure
+goes on.</dd>
+<dt>Restarts</dt><dd>If a restart can go on in the function, the code passes all
+registers that are needed there (see <a href="#continuing">Continuing after an error</a>). The call isn't a tail
+call, because it returns for a non-local exit, or with the values of a
+function that a restart called.</dd>
+</dl>
+
+<p>
+Lisp binds <code>*free-interrupt-context-index*</code> for this, not C, because the
+debugger takes the binding stack pointer of a frame from what its callee
+saved. If C made the binding, the index would stay bound after the erring
+frame is restarted.
+</p>
+</div>
+</div>
+<div id="outline-container-continuing" class="outline-3">
+<h3 id="continuing">Continuing after an error</h3>
+<div class="outline-text-3" id="text-continuing">
+<p>
+On arm64 and x86-64 a handler for an internal error can change the registers
+and the PC in the context and return, and the function goes on from there. The
+restarts for undefined functions, unbound variables and wrong numbers of
+arguments need this. On wasm a compiled function can't be entered in the
+middle. There are two cases, and neither adds code to the path without an
+error:
+</p>
+
+<ol class="org-ol">
+<li><p>
+<b>Calling another function.</b> <code>undefined-tramp</code> runs in the place of the
+undefined function. Its error call returns what the error function returns,
+so whatever that does counts as the call's result. All error calls go
+through the assembly routine <code>internal-error-tramp</code>. When <code>internal-error</code>
+returns, this routine loads the arguments from the context and makes a tail
+call through the slot there. This gives an undefined function its four
+restarts: retry, use another function, return values, return nothing.
+<code>replace-function</code> and <code>call-form</code> after a wrong number of arguments work
+the same way, with <code>context-call-function</code> as on arm64.
+</p>
+
+<p>
+<code>funcall</code> of a symbol goes through the assembly routine <code>call-symbol</code>, as
+on arm64 and x86-64, so an undefined symbol gets the same restarts. What
+isn't callable gets <code>use-value</code>.
+</p></li>
+
+<li><b>Going on inside the function.</b> This is for unbound variables, <code>#'name</code>,
+extra arguments or unknown keywords that are to be ignored, a bad list in
+<code>values-list</code>, and a function that returns a wrong number of values. The
+error site also passes the registers that the code at the restart label
+needs. If the compiler can't tell which these are, it records no restart
+location, and the error can't be continued. The debug info has the offset
+of the label in the code object, as on other platforms. It isn't a case,
+because the interpreter needs the exact place. When a restart is chosen,
+<code>incf-context-pc</code> puts that offset into the context and the slot of the
+runtime's <code>interpret</code> function into its PC, and the same tail call goes
+there. The interpreter takes the registers from the context, starts at the
+offset and finishes the function, and the results go back to the compiled
+caller. Functions that it calls run compiled, and so do later calls of the
+function. At the next error in the same call of the function, the
+interpreter itself has made the error call. Then <code>interpret</code> only returns to
+it with the context, so a loop can have any number of errors.</li>
+</ol>
+
+<p>
+Returning the value to the compiled code instead would need a branch back at
+every such error, and the engine would have to keep the locals over the error
+call.
+</p>
+
+<p>
+The tests are <code>:undefined-restart</code> and <code>:undefined-restart-call-symbol</code> in
+<code>condition-2.pure.lisp</code>, and those of <code>replace-function</code> and <code>call-form</code> in
+<code>interface.pure.lisp</code>.
+</p>
+</div>
+</div>
+<div id="outline-container-debug-info" class="outline-3">
+<h3 id="debug-info">Debug information</h3>
+<div class="outline-text-3" id="text-debug-info">
+<p>
+The debug info has the case for each code location and function start. <code>sb-di</code>
+asks the runtime for the code object of a PC, subtracts the first PC of that
+and looks for the result. A location that has no case itself gets that of the
+place before it. Every call and every error has its own, so the location of a
+frame is exact. For breakpoints the debug info has the offsets of other
+locations as well (see <a href="#breakpoints">Breakpoints</a>).
+</p>
+
+<p>
+An internal error needs no special case. Its call has a PC like any other, and
+the debugger finds the context on the vector of interrupt contexts. The
+function's variables are in its frame or in the context.
+</p>
+
+<p>
+<code>disassemble</code> prints one line per wasm instruction and indents nested blocks.
+Branch targets have labels. Notes say what a call calls: <code>full call</code> is a Lisp
+function through a table, <code>local call of</code> is followed by the name of a
+function of the same component, <code>C function</code> also has the signature, and
+<code>CONS</code>, <code>REENTER</code>, <code>POLL</code> and a few others are functions that every module
+has or imports. There are also notes for constants from the code object,
+errors, assembly routines and foreign symbols.
+</p>
+
+<p>
+The wasm functions of a component are printed in the order in which it has
+them, entry points first, and in segments with a heading each, as on other
+platforms: the XEP, the entry points for optional arguments and <code>&amp;more</code>, the
+main function, and each local function. A wasm function starts with a line for
+its locals, and one that isn't an entry point has a line with the registers
+that are its parameters. Unlike on other platforms, <code>disassemble</code> includes the
+XEP.
+</p>
+
+<p>
+This is the call of <code>g</code> in <code>(list (car x) (g x))</code>. The <code>BR_IF</code> is for
+non-local exits:
+</p>
+
+<pre class="example" id="orgcd054d6">
+; 8F:       2006               LOCAL.GET $6                   ; the car
+; 91:       2000               LOCAL.GET A0
+; 93:       4100               I32.CONST 0
+; 95:       4100               I32.CONST 0
+; 97:       2005               LOCAL.GET CSP
+; 99:       4104               I32.CONST 4
+; 9B:       2003               LOCAL.GET CFP
+; 9D:       41AEAB8601         I32.CONST #x2195AE             ; return PC
+; A2:       360224             I32.STORE 36
+; A5:       41B7B300           I32.CONST #x19B7               ; G
+; A9:       110000             CALL_INDIRECT 0, 0             ; full call
+; AC:       45                 I32.EQZ
+; AD:       0D00               BR_IF L0
+; AF:       413B               I32.CONST 59
+; B1:       101C               CALL 28                        ; CONS
+; B3:       101C               CALL 28                        ; CONS
+</pre>
+</div>
+</div>
+<div id="outline-container-breakpoints" class="outline-3">
+<h3 id="breakpoints">Breakpoints</h3>
+<div class="outline-text-3" id="text-breakpoints">
+<p>
+The engine runs its own copy of a function, so writing into the code object
+has no effect on the code that runs. While a code object has breakpoints, the
+slots of its entry points in the table of code, and those of their names in
+the table of names, therefore call an interpreter in the runtime
+(<code>src/runtime/wasm-interp.c</code>). It executes copies of the code object's
+functions that have the byte <code>#xFF</code> in place of an opcode where a breakpoint
+is. Local functions have no slots and need none: only the code object itself
+calls them, and the interpreter executes those calls too. The code object
+doesn't change, so <code>disassemble</code> doesn't see breakpoints. In a saved core they
+are set again when it starts. Code without breakpoints stays compiled, and
+when the last breakpoint is removed, the slots get the compiled functions
+back.
+</p>
+
+<ul class="org-ul">
+<li><b>What the debugger sees.</b> At a breakpoint, the interpreter stores the
+registers on the control stack as an interrupt context, followed by the
+operand stack, and calls <code>handle-breakpoint</code>. So the debugger and GC find
+the same as after a signal on other platforms. If the debugger sets a
+register in the context, the interpreter sets the local.</li>
+<li><b>Where a breakpoint goes.</b> Locations of the kinds <code>:block-start</code>,
+<code>:tail-call-site</code> and <code>:non-local-entry</code> have the same PC as the location
+before them, so the debug info has their offsets in the code as well.
+Because a value is computed where it is used, a variable's register may not
+have the value yet at a location. In that case the debug info names another
+register that has it. It does that only for words; a float that isn't in its
+own register yet isn't available at the location. With <code>debug</code> 2 or more,
+the live variables are in their registers at the start of each block, which
+makes such code 2% larger. Together this makes the core 0.6 MB larger, or
+0.5 MB after gzip.</li>
+<li>For a <b>function-end breakpoint</b> the debugger replaces the return PC in the
+frame, as on other platforms. Compiled code never looks at it, but the
+interpreter does after it has handled a breakpoint. It then calls the
+debugger with the returned values in the standard registers.</li>
+</ul>
+
+<p>
+A function may be running compiled code when it gets its first breakpoint.
+Then all compiled frames since C last called Lisp return a count of 0, as for
+a non-local exit, but with a mark in the memory cell for the target frame.
+What called the first of them runs the interpreter for each frame, newest
+first. The locals of a compiled function can't be read, but all that it needs
+after a call is in its frame, for GC, or can be computed from the frame
+pointer. <code>src/runtime/wasm-frames.c</code> finds out where by following the
+function's body with value numbers for locals, operands and frame words, so
+the compiler records nothing for it. In the whole image this works for 72,519
+calls, 56,726 errors and 1,284 places that non-local exits go to. It fails for
+two calls, which pass whatever is in a register for a keyword argument that
+isn't supplied. Frames of those go on with compiled code.
+</p>
+
+<p>
+<code>step</code>, <code>trace</code> with <code>:encapsulate nil</code> and the stepping commands of the
+debugger work this way, also from <code>break</code>. Frames older than the last call of
+Lisp by C stay compiled until something exits to them.
+</p>
+</div>
+</div>
+<div id="outline-container-allocation" class="outline-3">
+<h3 id="allocation">Allocation and foreign calls</h3>
+<div class="outline-text-3" id="text-allocation">
+<p>
+Allocation calls functions that every module has:
+</p>
+
+<ul class="org-ul">
+<li><code>allocate</code> takes a size;</li>
+<li><code>allocate_or_error</code> is for sizes that the heap may have no room for (see
+<a href="#heap-exhaustion">Running out of heap</a>);</li>
+<li><code>cons</code> makes a cons, and <code>cons-2</code> two, as <code>list*</code> does with three arguments;</li>
+<li>four others make a float object, or a bignum of a 64-bit integer with or
+without a sign.</li>
+</ul>
+
+<p>
+They bump the pointer of an allocation region and call the C runtime when the
+region is full. A list is a nest of calls to <code>cons-2</code> and <code>cons</code>. V8 inlines
+them where the code is hot, so this is as fast as an inline sequence, and it
+makes the core 2 MB smaller. None of them collects garbage (see <a href="#gc">Garbage collection</a>).
+</p>
+
+<p>
+<code>allocate</code>, <code>cons</code>, <code>cons-2</code> and those that box call one more function with
+their region, which does the rest. It is there for V8's inlining. How much a
+function may grow by it depends on how many of the module's functions are
+smaller than 50 bytes. Up to a quarter of them, it may only double, and so a
+recursive function can't be inlined into itself. From half of them on, it may
+grow to five times its size. A module for one code object has few functions,
+so these count. If <code>allocate</code> and <code>cons</code> each had the whole code, they would
+be larger than that, and a recursive local function would take a third more
+time.
+</p>
+
+<p>
+<code>copy-list</code>, <code>append</code>, <code>reverse</code> and the like have a VOP that makes the first
+cons this way and then fills the region of conses in a loop, as on arm64 and
+x86-64. A list of <code>&amp;rest</code> arguments is made by <code>listify</code>, a function of the
+runtime. Since nothing collects garbage before such a list is complete, no card
+has to be marked for it (see <a href="#gc">Garbage collection</a>), nor for the copy that <code>copy-structure</code>
+makes.
+</p>
+
+<p>
+Wasm has no negative offsets, and a tagged pointer is above the first word of
+its object. So VOPs store the first words of a new object at its address, before
+they add the lowtag.
+</p>
+
+<p>
+Special bindings are calls of such functions too. <code>bind</code> puts the symbol and
+its old value on the binding stack, marks the symbol's card and stores the new
+value, and <code>unbind</code> does the reverse for one binding. In place this would take
+67 bytes for a binding and 36 for its end instead of 9 and 6, and it isn't
+faster.
+</p>
+
+<p>
+<code>replace</code>, <code>fill</code> and the like use <code>memory.copy</code> and <code>memory.fill</code>, which
+engines do with the machine's widest registers. For short vectors the call into
+the engine takes longer than a loop, so four functions of the runtime choose
+between the two: <code>copy</code> and <code>fill</code> for bytes, <code>copy_objects</code> and
+<code>fill_objects</code> for words that GC may look at. 4,096 characters are copied in
+325 ns, and in 1,217 ns by the loop that arm64 has for this.
+</p>
+
+<p>
+A foreign call saves every live value in its frame first, and stores the PC of
+case 0 above it, so that GC keeps the code object. It also stores the stack
+and frame pointers in two fixed memory cells, so C can walk the Lisp stack,
+call back into Lisp, or collect during the call (see <a href="#foreign-calls">Foreign calls</a>).
+</p>
+</div>
+</div>
+</div>
+<div id="outline-container-code-objects" class="outline-2">
+<h2 id="code-objects">Code objects, fasl files and genesis</h2>
+<div class="outline-text-2" id="text-code-objects">
+<p>
+A code object stays an ordinary SBCL code object whose instructions are the
+bodies of its wasm functions, so fasl files, genesis and the heap need no new
+object kinds.
+</p>
+</div>
+<div id="outline-container-layout" class="outline-3">
+<h3 id="layout">The layout of a code object</h3>
+<div class="outline-text-3" id="text-layout">
+<p>
+The boxed header, constants, simple-fun headers and debug info are unchanged.
+The text begins with the jump table count and three words:
+</p>
+
+<ul class="org-ul">
+<li>the offset of the first function;</li>
+<li>the number of functions in the high half, and the number of cases in the low
+half;</li>
+<li>the PC of case 0 in the debugger's form, whose low bits have the size of the
+frame in words, or 0 if the calls store both words.</li>
+</ul>
+
+<p>
+Then come the simple-fun headers and other data, and the functions, those of
+the simple-funs first and in their order. After the last one are the data of
+the errors in the order of their calls, and the usual function offset table.
+</p>
+
+<p>
+Each function has a description and the body. The body is what a module has
+too: the declarations of the locals, the code and the final <code>end</code>. The
+description is what the runtime and the debugger can't see in it, mainly which
+registers its locals are. It has up to four LEB128 numbers:
+</p>
+
+<ul class="org-ul">
+<li>flags and a mask of registers. The flags say whether it is a local function,
+and whether it has locals for the address of its code object and for its
+first PC. The mask has the integer registers that are locals but not
+parameters;</li>
+<li>the case of its start, which the first function leaves out, because it is 0;</li>
+<li>for a local function, a mask of the integer registers that are its
+parameters;</li>
+<li>for a local function, a mask of the float registers that are.</li>
+</ul>
+</div>
+</div>
+<div id="outline-container-linking" class="outline-3">
+<h3 id="linking">Linking</h3>
+<div class="outline-text-3" id="text-linking">
+<p>
+The engine gets the bodies in the code object byte for byte, as <code>disassemble</code>
+prints them. A few constants in them depend on where the code is and on what
+else is loaded. All are padded LEB128 numbers, so they can be set without
+moving anything.
+</p>
+
+<p>
+The loader or genesis sets some of them by fixups, as on other platforms: the
+indices of the names that the code calls, assembly routines, addresses in the
+alien linkage table, layout ids and C signatures. The runtime sets the rest
+when it gives the code object its slots:
+</p>
+
+<ul class="org-ul">
+<li>the PCs in calls, errors and polls;</li>
+<li>the slot that a function passes to <code>REENTER</code>, its own or that of its reentry;</li>
+<li>the index in the module of each function that a local call or a jump goes
+to;</li>
+<li>the address of the code object and its first PC, at the start of each
+function that uses them.</li>
+</ul>
+
+<p>
+For example, the runtime sets two constants in
+<code>(defun by-name (x) (list (area x 3)))</code>:
+</p>
+
+<pre class="example" id="org1c1454e">
+;; the slot of the entry point, for REENTER
+I32.CONST #x6463
+RETURN_CALL 13
+
+;; the return PC, stored in slot 1 of the new frame
+LOCAL.GET CFP
+I32.CONST #x21918E
+I32.STORE 32
+I32.CONST #x1A5C           ; the index of AREA, set by the loader
+CALL_INDIRECT 0, 0
+</pre>
+
+<p>
+In a fasl file the slot is 0, because this is the first entry point of its
+code object, and the PC only has the case. More exactly, it has how many cases
+there are between this one and the one of the PC before it in the code,
+shifted left by 1, with bit 0 set if the PC is to be negated. These numbers
+compress better than the cases, and about half of them are 0.
+<code>save-lisp-and-die</code> brings the constants back into this state, so a core has
+them in it too. With the slots in it, the download would be 359 KB larger.
+</p>
+
+<p>
+The runtime finds the constants by decoding the code, since the compiler
+always writes them in the same place before a call. That takes 18 of the 100
+ms of a start.
+</p>
+
+<p>
+<b>The core's module.</b> When it starts, the runtime walks the code in the heap
+and gives each function a slot. Then it emits one module with these parts:
+</p>
+
+<ul class="org-ul">
+<li>a type section with the fixed types, one for each C signature, and one for
+each combination of parameters that local functions have;</li>
+<li>imports for the memory, the five tables, 26 functions of the runtime and the
+exception tag for exits past C functions;</li>
+<li>18 functions of its own, for allocation, boxing, generic arithmetic and
+special bindings;</li>
+<li>a custom section with branch hints, see below;</li>
+<li>the functions of all code objects, with their bodies copied from the heap;</li>
+<li>the trampolines, and the function that sends breakpoints to the interpreter;</li>
+<li>element segments, which put each entry point and reentry in its slot, fill the
+tables of names, and put the module's own functions into the table of C
+functions, where the interpreter for breakpoints finds them.</li>
+</ul>
+
+<p>
+V8 compiles functions as they are first called, so making the module takes 30
+to 50 ms.
+</p>
+
+<p>
+Some of the imported functions can't be written in C, because they return two
+values or tail call Lisp. Those are in <code>wasm-assem.S</code>: they enter Lisp, continue
+a function on a new stack, signal an error or start the interpreter.
+</p>
+
+<p>
+<b>Later modules</b> are made at the first call. A module takes about 58 μs and 40
+KB of the engine's memory, however small it is, and a file that is loaded has
+many top level forms and functions. So <code>compile</code> and the loader only give a
+code object its slots. The slots of table 2 hold a function that every free
+slot has, too. When it is called, it finds all code that has no module yet,
+makes one module for it, and calls the function whose address is in the word
+for closures. ASDF, with 688 code objects, loads in 89 ms this way instead of
+</p>
+<ol class="org-ol">
+<li></li>
+</ol>
+
+<p>
+A call by name doesn't store the function in that word. So a name whose
+definition has no module keeps its trampoline, which calls the definition as
+<code>funcall</code> does, until there is one.
+</p>
+
+<p>
+<b>Branch hints.</b> A module can say which branches are unlikely. The engine then
+puts their targets out of the way, and keeps values in registers on the likely
+path. V8 uses this in its optimizing compiler, and an engine that doesn't know
+the section ignores it. The slow paths of allocation and generic arithmetic
+have a hint in every module. Programs that spend their time there take up to
+25% less. In the modules that are made after the start, each test for a
+non-local exit after a call has one too, which makes calls 5 to 10% faster.
+The core has 72,000 such tests, and the engine would take 8 ms to read hints
+for them at each start. In its own code they gain 1 to 2%. Hints for errors,
+stack checks and polls make no difference.
+</p>
+
+<p>
+<b>Genesis</b> gives each name that code calls an index, which goes into the fdefn.
+At the end it writes <code>*name-table*</code>, with the fdefn for each index, and
+<code>*c-signatures*</code> into the core. The format of core files is unchanged.
+</p>
+
+<p>
+All 25,696 functions in the code objects of the core were compared with those
+in its module, and each has the same bytes.
+</p>
+</div>
+</div>
+<div id="outline-container-modules" class="outline-3">
+<h3 id="modules">Code objects and modules</h3>
+<div class="outline-text-3" id="text-modules">
+<p>
+On a native platform the processor runs the bytes in the code object. Here
+they are the source of functions in a module, so there are always two copies
+of the wasm code. The engine makes machine code from the second.
+</p>
+
+<ul class="org-ul">
+<li><b>In the heap:</b> the bodies in the code object. They are needed after linking
+too, because the engine doesn't give the bytes of a module back:
+<code>disassemble</code>, the debugger, the interpreter for breakpoints, the handling
+of internal errors and <code>save-lisp-and-die</code> all read them. Those in the core
+take 10.5 MB.</li>
+<li><b>In the engine:</b> the module. The runtime makes one of 11.0 MB for all the
+code in a core, each time that it starts, since a core file has only the
+code objects. Code that is compiled or loaded later gets a module when it is
+first called, together with all other code that has none by then (see
+<a href="#linking">Linking</a>).</li>
+</ul>
+
+<p>
+Two tables connect them. The index in both is a slot:
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-left">
+
+<col  class="org-left">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">Table</th>
+<th scope="col" class="org-left">Where it is</th>
+<th scope="col" class="org-left">What a slot has</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left"><code>code_slots</code></td>
+<td class="org-left">A C array in linear memory, outside the Lisp heap</td>
+<td class="org-left">The code object, and in its first slot its index in the module</td>
+</tr>
+
+<tr>
+<td class="org-left">Table 2</td>
+<td class="org-left">In the engine</td>
+<td class="org-left">The compiled entry point or reentry, or nothing for the others</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+<b>Lifetimes.</b> The Lisp GC decides when code dies, and the engine follows.
+<code>code_slots</code> is like a weak table: it isn't a root, so a code object lives
+only if something else refers to it, such as a function, an fdefn or a PC on
+the stack. GC never has to update it, because code doesn't move while Lisp
+runs. The slot in the function table keeps the function alive in the engine.
+Only a mark-only GC finds dead code (see <a href="#gc">Garbage collection</a>). After it the runtime clears
+the slots of dead code in both tables, and the engine can free the module when
+all of its code is dead. The table of names works the same way, with the weak
+vector <code>*name-table*</code>: the entry of a dead fdefn is <code>NIL</code>, and the runtime
+clears its slot.
+</p>
+
+<p>
+The core's module is one unit, and the engine never frees it. If a function in
+the core is redefined, the memory of its old code object can be freed, but the
+engine's copy stays until a new core is saved and started.
+</p>
+</div>
+</div>
+</div>
+<div id="outline-container-runtime" class="outline-2">
+<h2 id="runtime">Runtime</h2>
+<div class="outline-text-2" id="text-runtime">
+<p>
+The runtime is SBCL's C runtime (<code>src/runtime</code>) compiled with Emscripten, not
+rewritten in JavaScript. So GC, the core loader and saver, ldb and libc with
+its in-memory file system all exist already. What had to be written are the
+arch and OS files, as for any port, the module linker and the interpreter for
+breakpoints.
+</p>
+
+<p>
+JavaScript is only used for what C can't do: making a module, reading or
+writing a function table, and what only Node's or the browser's functions
+offer.
+</p>
+
+<p>
+This is what differs from a native port:
+</p>
+
+<dl class="org-dl">
+<dt>Lisp spaces</dt><dd>Emscripten's own data, stack and heap are linked above the
+spaces (<code>GLOBAL_BASE</code>), so the spaces are plain ranges of the one linear
+memory, where other ports call <code>mmap</code> with fixed addresses.</dd>
+<dt>Code</dt><dd>C walks the code objects and makes a wasm module of their function
+bodies. A few lines of JavaScript instantiate it with the runtime's memory.</dd>
+<dt>Function tables</dt><dd>There are five (see <a href="#example">An example of calls</a>). One has a slot for
+each function, and three are for the names that code calls. C functions stay
+in Emscripten's table.</dd>
+<dt>Calling Lisp from C</dt><dd>C builds the frame and calls a function of the first
+module of code, which calls the function in a slot and returns its value.</dd>
+<dt>Calling C from Lisp</dt><dd>A <code>call_indirect</code> straight into Emscripten's table,
+with the C function's own wasm type.</dd>
+<dt>Foreign symbols</dt><dd>A table made at build time from the symbols that the core
+needs, where other ports use <code>dlsym</code>.</dd>
+<dt>Traps and signals</dt><dd>The system delivers none. An error calls the runtime,
+which enters <code>internal-error</code> in Lisp (see <a href="#errors">Internal errors</a>). <code>SIGALRM</code> and
+signals that Lisp sends to itself are handled when Lisp polls (see
+<a href="#timers">Timers</a>), and so are <code>SIGINT</code> and <code>SIGCHLD</code> under Node (see <a href="#io">Sockets, pipes and other processes</a>).</dd>
+<dt>Blocking input</dt><dd><code>read</code>, as elsewhere. Under Node it blocks. In a page the
+worker makes a synchronous request, which a service worker answers with the
+next line typed.</dd>
+<dt>Sockets, pipes and other processes</dt><dd>Under Node another thread has them (see
+<a href="#io">Sockets, pipes and other processes</a>).</dd>
+</dl>
+</div>
+<div id="outline-container-foreign-calls" class="outline-3">
+<h3 id="foreign-calls">Foreign calls</h3>
+<div class="outline-text-3" id="text-foreign-calls">
+<p>
+A call to C is a typed <code>call_indirect</code> through Emscripten's table, which is
+table 1 in <a href="#example">An example of calls</a>. The compiler derives the wasm signature from the
+alien function type (<code>i</code> for 32-bit integers and pointers, <code>j</code> for 64-bit
+integers, <code>f</code>, <code>d</code>, <code>v</code> for no result) and emits the call with a fixup that
+names the signature. Whatever loads the code (genesis, or the loader in the
+image) turns the signature into a type index and records it in
+<code>*c-signatures*</code>, from which the module's type section is written. A
+function's address in Lisp is its index in the C table, so a function pointer
+that comes back from C can be called the same way.
+</p>
+
+<p>
+Wasm checks the type at every indirect call, so a Lisp declaration that
+disagrees with the C definition traps instead of passing garbage. This is also
+so if only the result differs, as for a <code>memset</code> that is declared to return
+nothing.
+</p>
+
+<p>
+A variadic C function takes a pointer to its variable arguments, which are in
+memory one after another. So <code>&amp;optional</code> in the alien function type, which
+marks where they start, makes the compiler store them in a <code>with-alien</code> array.
+A call without any still needs the mark, as it has to pass the pointer.
+</p>
+
+<p>
+<b>Alien callbacks.</b> On other platforms the assembler wrapper is machine code in
+a static vector. Here C can only call a function in its table, so the module
+linker makes the wrapper, with the wasm type that the callback has in C. It
+stores the arguments on the control stack and calls
+<code>callback_wrapper_trampoline</code>, which all platforms share. The result comes back
+in memory.
+</p>
+
+<p>
+The wrapper of callback <i>n</i> is at index 4096 + <i>n</i> of the table. The runtime
+itself has a few hundred functions there, and the number differs between
+builds. So the address of a callback stays valid in a saved core, also if
+another runtime starts it. The type of each callback is in <code>*callback-types*</code>,
+from which the runtime makes the wrappers of a saved core in one module when it
+starts. A new callback gets a module of its own.
+</p>
+
+<p>
+A non-local exit from a callback passes the C functions as an exception, like
+any other.
+</p>
+</div>
+</div>
+<div id="outline-container-io" class="outline-3">
+<h3 id="io">Sockets, pipes and other processes</h3>
+<div class="outline-text-3" id="text-io">
+<p>
+Emscripten's libc has files, but no pipes to another process, no <code>fork</code>, and
+sockets only over WebSockets. Node has all of this, but tells what happens to a
+socket only in its event loop, and Lisp doesn't return to that. So under Node
+the runtime has a second thread for this, the I/O thread. It is a worker
+thread, with an event loop of its own. Lisp code still runs in only one thread.
+</p>
+
+<p>
+The I/O thread is in <code>wasm/io.js</code>, and <code>wasm-io.c</code> has the C functions that use
+it. It is started when it is first needed, which takes 25 ms.
+</p>
+
+<ul class="org-ul">
+<li><b>An operation.</b> To accept a connection, for example, Lisp's thread sends the
+I/O thread a message and waits for the answer in <code>Atomics.wait</code>. The I/O
+thread always answers at once, with <code>EAGAIN</code> if there is no connection yet.</li>
+<li><b>Blocking.</b> After that answer Lisp's thread waits until something happens in
+the I/O thread, and then tries again. It also wakes up for an alarm and for
+a signal, and runs their handlers. So a timer can interrupt <code>read-line</code> on
+a socket.</li>
+<li><b>Descriptors.</b> A socket or pipe has an entry in Emscripten's table of
+streams, with functions of its own for reading and writing. So <code>read</code>,
+<code>write</code>, <code>dup</code> and <code>close</code> in libc work on it, and streams and <code>serve-event</code>
+in Lisp need no change.</li>
+<li><b>What Lisp was started with.</b> The standard streams and files stay with
+Lisp's thread, which reads and writes them through Node as before. Only when
+Lisp asks whether a terminal or a pipe has input does the I/O thread take
+over reading from it. It reads only while Lisp waits, since a child process
+may read the same terminal.</li>
+<li><b>Child processes.</b> <code>spawn</code> in <code>wasm-io.c</code> takes the place of the one in
+<code>run-program.c</code> and has Node start the program. <code>waitpid</code> and <code>kill</code> are
+replaced, too.</li>
+<li><b>Signals.</b> The I/O thread notices a <code>SIGINT</code> within 50 ms, and the exit of a
+child process. If Lisp waits, that wakes it. If it runs, the I/O thread can't
+write the runtime's memory, which isn't shared, but Node's inspector can run
+a function in the busy thread. This makes Lisp poll, as for a GC.</li>
+</ul>
+
+<p>
+A message over a local socket and back takes 0.12 ms, against 0.07 ms in native
+SBCL on the same machine. In a page the same functions fail with <code>ENOSYS</code>.
+</p>
+
+<p>
+These don't work: pseudo-terminals; <code>fork</code>; most socket options, out-of-band
+data, abstract names and datagrams over Unix sockets. <code>process-status</code> doesn't
+say that a child is stopped. Opening a named pipe that no process has open at
+the other end can't be interrupted, as Node opens files in Lisp's thread. An
+argument for a program has to be valid UTF-8, or <code>run-program</code> signals an error.
+</p>
+
+<p>
+The tests are those of <code>sb-bsd-sockets</code> and <code>sb-posix</code>,
+<code>run-program.impure.lisp</code>, and <code>(:interrupt :another-process)</code> in
+<code>wasm.impure.lisp</code>.
+</p>
+</div>
+</div>
+<div id="outline-container-gc" class="outline-3">
+<h3 id="gc">Garbage collection</h3>
+<div class="outline-text-3" id="text-gc">
+<p>
+The collector is gencgc, which copies live objects from one generation to the
+next, except for those that are pinned and for code. SBCL's other collector,
+mark-region, needs threads and only supports x86-64 and arm64. There are three
+kinds of collection:
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-left">
+
+<col  class="org-left">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">Collection</th>
+<th scope="col" class="org-left">When</th>
+<th scope="col" class="org-left">What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left">Ordinary</td>
+<td class="org-left">At the next check after 13 MB have been allocated, 5% of the heap, or by <code>(gc)</code></td>
+<td class="org-left">Copies the nursery, and older generations when they have grown enough</td>
+</tr>
+
+<tr>
+<td class="org-left"><code>(gc :full t)</code></td>
+<td class="org-left">When it is called</td>
+<td class="org-left">Copies all generations except the pseudo-static one, which has the objects of the core</td>
+</tr>
+
+<tr>
+<td class="org-left">Mark-only</td>
+<td class="org-left">By <code>(gc :gen 7)</code>, and after another GC once 1,024 code objects have been linked</td>
+<td class="org-left">Marks the live objects of all generations, frees the others and moves none</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+Only the mark-only GC frees code. The rest of this section is what is different
+on wasm.
+</p>
+
+<p>
+<b>When it can run.</b> GC can't see wasm locals, so it only runs when all live
+values are on the control stack. That is never the case in an allocation. If
+the allocator finds that a GC is due, it sets the limit of the control stack
+to 0, and also a word that loops test, so that the next check calls the
+runtime. A function checks the stack when it is entered, which costs nothing
+extra, since the stack limit needs that check anyway. If the check fails, the
+function makes a tail call to <code>REENTER</code>, which saves the arguments, calls the
+runtime, and then calls the function again (see <a href="#stack-check">The stack check at a function's entry</a>). A loop that
+allocates has a check of its own after the allocation, which calls <code>POLL</code> with
+the live registers. There is a <code>POLL</code> for each number of them from zero to four,
+and more go on the control stack. A foreign call saves all live registers
+first, so GC can run in one, which is how <code>(gc)</code> works. Nothing interrupts Lisp
+code, so there is no pseudo-atomic.
+</p>
+
+<p>
+These checks do what safepoints do with <code>:sb-safepoint</code>, but that feature is
+off. It needs <code>:sb-thread</code>, a page that can be protected, and a signal handler
+that Lisp continues from. The port has its own <code>insert-safepoint</code> VOP and uses
+the <code>insert-safepoints</code> policy and the code in <code>ir2tran.lisp</code> that puts the
+VOP at the head of loops. The differences:
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-left">
+
+<col  class="org-left">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">&#xa0;</th>
+<th scope="col" class="org-left"><code>:sb-safepoint</code></th>
+<th scope="col" class="org-left">wasm</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left">Purpose</td>
+<td class="org-left">stop the other threads for a GC</td>
+<td class="org-left">get all live values onto the control stack</td>
+</tr>
+
+<tr>
+<td class="org-left">Check</td>
+<td class="org-left">a load from a page that gets protected</td>
+<td class="org-left">a comparison with the stack limit, which gets set to 0; loops test another word</td>
+</tr>
+
+<tr>
+<td class="org-left">Registers</td>
+<td class="org-left">in the signal context</td>
+<td class="org-left">saved by the check</td>
+</tr>
+
+<tr>
+<td class="org-left">Function entry</td>
+<td class="org-left">an extra load</td>
+<td class="org-left">part of the stack check</td>
+</tr>
+
+<tr>
+<td class="org-left">Allocation</td>
+<td class="org-left">after each one</td>
+<td class="org-left">only in loops that allocate</td>
+</tr>
+
+<tr>
+<td class="org-left">Other loops</td>
+<td class="org-left">always, by default</td>
+<td class="org-left">by policy, and in loops that only wait, for timers</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+With one thread, a GC only becomes due when that thread allocates, so a loop
+that doesn't allocate can't hold it up. With several threads every loop would
+have to check, and the runtime would need a protocol like that in
+<code>safepoint.c</code>, with a flag instead of the protected page.
+</p>
+
+<p>
+<b>Why the control stack pins objects.</b> On arm64 a call can overwrite the
+registers, so a function loads the values that it still needs from the stack
+again after the call, and GC can move an object and update the stack. On wasm
+the values stay in the function's locals over the call. The function also
+stores them in its frame, where GC finds them, but it goes on with those in the
+locals, which GC can't update. So <code>pin_control_stack</code> pins every object that a
+word on the control stack points to.
+</p>
+
+<p>
+To let these objects move, a function would have to load each local from the
+frame again when it first uses it after a call. The core has about 177,000 such
+uses, 2.3 for each call, so its code would grow by 8%. Little is pinned as it
+is: 23 objects in a GC at the toplevel, and 1,008 in one below 1,000 frames
+that have a list each.
+</p>
+
+<p>
+<b>Why a word there can be ambiguous.</b> Objects would have to be pinned even if GC
+knew which words are descriptors. That it doesn't know is a choice, not
+something that wasm forces. On arm64 unboxed values that are live over a call
+go on the number stack. The port has none: as on x86, they are in the frame,
+too, and local calls pass them there. The words that <code>REENTER</code>, <code>POLL</code> and
+internal errors save can also be unboxed. So GC pins a word's object only if
+the word is exactly a tagged pointer to an object, and ignores it otherwise.
+</p>
+
+<p>
+A number that happens to be such a pointer can keep a dead object alive until
+the frame is gone. With 37 MB in the heap, 1 of 4,000 random words was one. A
+number stack would prevent this, except for what is saved from registers. The
+port had one at first, and 1,642 of 19,599 functions had a frame on it.
+Removing it made the code 144 KB (1%) smaller.
+</p>
+
+<p>
+<b>Code doesn't move.</b> The address of a code object is a constant in its
+functions, so copying collections pin all code pages. Precise stack scanning
+wouldn't change that. When a core is saved, no Lisp code runs afterwards, so
+then code moves like other objects. The runtime sets the constants when the
+core starts.
+</p>
+
+<p>
+<b>Dead code is freed.</b> As copying collections pin all code, code dies only in a
+mark-only GC. Then the runtime clears the table slots of the dead code, so that
+the engine can free the functions that aren't in the core's module, and gives
+the slots to new code (see <a href="#modules">Code objects and modules</a>). A page with no live code left on it is
+free again. The gaps between live code objects aren't used again, and go away
+when a core is saved.
+</p>
+
+<p>
+Return pseudo-PCs on the control stack may be the only references to code. So
+a mark-only GC takes every word there with the low bits 10 for one and marks
+the code of its slot. Characters have the same low bits, but they can only
+keep dead code for longer. The function that is running has no frame entry of
+its own, so a check that calls the runtime pushes its pseudo-PC first, and a
+foreign call stores that of case 0.
+</p>
+
+<p>
+<b>Card marks.</b> Pages can't be protected, so compiled code marks the card of an
+object when it stores a pointer into it, as on other platforms with
+<code>:soft-card-marks</code>. A card has 512 bytes. The card table is at a fixed address
+and has a byte for each card of 2 GB, so a mark is a shift and a store. Code
+objects also need a flag in their header that says that they were written,
+which <code>code-header-set</code> sets as on other platforms.
+</p>
+
+<p>
+Emscripten ignores <code>madvise</code>, which gencgc uses on Linux to zero freed pages,
+so the wasm build zeroes them with <code>memset</code>. Otherwise freed pages would keep
+their contents.
+</p>
+
+<p>
+<b>A saved core has no read-only space.</b> On other platforms, <code>save-lisp-and-die</code>
+moves symbol names and other constants to a read-only space just below the
+dynamic space. On wasm, pages can't be protected, and the card table is there,
+so the constants stay in the dynamic space.
+</p>
+</div>
+</div>
+<div id="outline-container-exhausted-stacks" class="outline-3">
+<h3 id="exhausted-stacks">Exhausted stacks</h3>
+<div class="outline-text-3" id="text-exhausted-stacks">
+<p>
+<b>Cleanup forms.</b> On other platforms the guard page stays unprotected until the
+stack has unwound past it, so cleanup forms near the top have room to run. On
+wasm, 64 KB of the control stack and 200 KB of the engine's stack are kept for
+handling the error. The runtime remembers that the stack was exhausted, and
+until a check finds the usual room again, functions may use this reserve and
+nothing is signaled. So the error is signaled once and every cleanup form
+runs, on stacks of 1 and 7 MB.
+</p>
+
+<p>
+To find out how much of the engine's stack is left, the runtime calls a
+function that calls itself until the stack overflows. It raises the limit by
+only 32 KB of the engine's stack at a time. So 2,000 recursions of 200 calls
+each that begin just below the first limit take 60 to 80 ms, where measuring
+the whole stack at each check would take 1,500 to 1,850. With Node's usual
+stack a recursion gets 1.6% less deep. Doubling the step in nested calls is
+slower, because a step that is too large overflows the stack as well.
+</p>
+
+<p>
+<b>With breakpoints.</b> Each call that the interpreter makes takes about 1,300
+bytes of the engine's stack, which the check of the control stack doesn't know
+about. So the runtime lowers the limit for each such call until it returns.
+With 7 MB for the engine's stack, the control stack is then full after 4,600
+to 11,000 calls, without breakpoints after about 43,000.
+</p>
+
+<p>
+<b>The binding stack.</b> Without guard pages, the check of the control stack has
+to be enough for this stack too. <code>pad-control-frame</code> therefore makes each
+frame at least as large as the bindings that its function makes. <code>progv</code> can
+bind any number of variables, so it also checks how far the binding stack
+pointer is above the control stack pointer, and signals
+<code>binding-stack-exhausted</code>. The stack has 6 MB of addresses. Memory that isn't
+used costs nothing.
+</p>
+
+<p>
+A check in every binding would be simpler, but would make all of them slower.
+</p>
+
+<p>
+The tests are <code>:cleanup</code>, <code>:binding-stack</code> and <code>:many-bindings</code> in
+<code>exhaust.impure.lisp</code>.
+</p>
+</div>
+</div>
+<div id="outline-container-heap-exhaustion" class="outline-3">
+<h3 id="heap-exhaustion">Running out of heap</h3>
+<div class="outline-text-3" id="text-heap-exhaustion">
+<p>
+The C function that signals <code>heap-exhausted-error</code> is that of the other
+platforms. It is called if the allocator finds no room for an object outside
+of GC, which in practice means a large vector. Smaller objects start a GC
+first, and running out of heap during GC ends the session, here as elsewhere.
+</p>
+
+<ul class="org-ul">
+<li><b>The call.</b> C can only call Lisp if it knows the stack and frame pointers.
+So <code>allocate_or_error</code> takes them and a PC as well as the size, and if the
+region is full, it passes them on to C, which makes a frame from them. The
+caller may still have values there that it hasn't read, so C restores the
+two words afterwards. No code location begins at an allocation. The PC is
+that of the last case before it, and so a backtrace shows that place.</li>
+<li><b>The exit.</b> A handler leaves C by an exception (see <a href="#decisions">Main design decisions</a>), so
+the code doesn't check a count of values after the allocation.</li>
+<li><b>The cost.</b> 1,535 allocations in the core call <code>allocate_or_error</code>, which
+makes the code 14 KB larger, or 7 KB after gzip. The others call <code>allocate</code>:
+objects of a fixed size and vectors that can't have more than 16 KB, by the
+type of their length. If there is no room for one of these, the session ends.</li>
+</ul>
+
+<p>
+The tests are those named <code>(:exhaust :heap ...)</code> in <code>wasm.impure.lisp</code>.
+</p>
+</div>
+</div>
+<div id="outline-container-timers" class="outline-3">
+<h3 id="timers">Timers</h3>
+<div class="outline-text-3" id="text-timers">
+<p>
+<code>with-timeout</code> and <code>schedule-timer</code> need no change in Lisp. The runtime
+defines <code>setitimer</code> and remembers the time of the next alarm. No signal comes
+when that is reached, so the runtime has to look at the clock. When the time
+has come it sets the stack limit to 0, and also the memory cell that loops
+test. The next stack check or poll then calls the runtime's <code>poll</code>, which
+calls the handler for <code>SIGALRM</code>. Inside <code>without-interrupts</code>, <code>poll</code> sets
+<code>*interrupt-pending*</code> instead, and <code>receive-pending-interrupt</code> polls again at
+the end.
+</p>
+
+<p>
+On other platforms a handler gets the context of the interrupted code. Here that
+has only the PC and the stack pointer, because a poll saves the registers on the
+control stack. The debugger finds the interrupted frame by the stack pointer.
+</p>
+
+<p>
+This is where the runtime looks at the clock:
+</p>
+
+<ul class="org-ul">
+<li><b>Sleeping and waiting.</b> <code>sleep</code> lasts until the alarm at most, and so does a
+wait for the I/O thread. Elsewhere waiting for input isn't interrupted: the
+alarm is only noticed when the input has come. While no Lisp code runs in the
+page, the worker's <code>setTimeout</code> takes the place of all this.</li>
+<li><b>Allocation.</b> The allocator looks whenever it starts a new region, but only
+if an alarm is set.</li>
+<li><b>Calls.</b> The stack limit is at most the stack pointer of the function that
+is running, so every deeper call that checks the stack enters <code>REENTER</code>.
+That counts down in Wasm code and lets the runtime look at the clock every
+100th time. Then it raises the limit to the stack pointer of the new
+function, calls it, and puts the old limit back. A call takes about 23 ns
+longer while an alarm is set, which makes (fib 32) three times slower, and
+no longer without one. <code>REENTER</code> then has a frame on the engine's stack for
+each call, so it also lowers the real limit by what that takes.</li>
+<li><b>After a full stack.</b> Cleanup forms run while the stack is still full, so
+every other call looks in the same way whether it has been unwound. Until
+then a call that finds it full isn't another error. An exit past <code>REENTER</code>
+restores the limits. If it also leaves a part of the stack for which the
+runtime has raised them, the runtime has already set the older ones, and
+<code>REENTER</code> doesn't touch them.</li>
+<li><b>Loops that only wait.</b> A loop that stores nothing and carries no variable
+from one round to the next, like <code>(loop)</code> or <code>(loop until (done-p x))</code>,
+always polls. What it passes to the functions that it calls doesn't count.
+Only a call or an interrupt can end such a loop, and a small function
+without calls of its own, as <code>done-p</code> may be, doesn't check the stack.</li>
+<li><b>Other loops</b> without calls or allocation poll by policy:
+<code>insert-safepoints</code>, by default on if <code>debug</code> is above <code>speed</code> and <code>space</code>.
+In all loops, polling would make a tight loop over a vector 30% slower.</li>
+</ul>
+
+<p>
+Some code still isn't interrupted at the default policy: a long loop of
+arithmetic, a loop that changes something and calls only functions that don't
+check the stack, and functions that only tail call each other.
+</p>
+</div>
+</div>
+<div id="outline-container-javascript" class="outline-3">
+<h3 id="javascript">Calling JavaScript</h3>
+<div class="outline-text-3" id="text-javascript">
+<p>
+The contrib <code>sb-js</code> calls JavaScript, and lets JavaScript call Lisp functions.
+Its README describes the operators. The compiler knows nothing of it. Its
+JavaScript half is <code>src/runtime/wasm/javascript.js</code>, which Emscripten links into
+the runtime.
+</p>
+
+<p>
+<b>Operations.</b> Lisp pushes the operands with a C call for each, and then calls
+<code>js_operate</code> with a number for what to do: get or set a property, call a method
+or a function, or make an object. That stores the result in memory and returns
+its type. Numbers and strings are copied, and so are specialized vectors of
+numbers, which become typed arrays. A string that is a constant in the
+code, such as the name of a property, is copied once, and after that pushed by
+number. So getting a property takes 80 ns, and calling a method 140 ns.
+</p>
+
+<p>
+<b>JavaScript's objects.</b> JavaScript keeps any other object that it returns in an
+array, and Lisp has a <code>js-object</code> with the index. A weak vector finds the
+<code>js-object</code> of an index, so the same object is always <code>eq</code>. After each GC an
+<code>*after-gc-hooks*</code> function frees the indices of those that are dead. An object
+that is small in Lisp can be large in JavaScript, so a GC also runs after 8,000
+new ones, or as many as are alive.
+</p>
+
+<p>
+<b>Lisp functions.</b> For a Lisp function JavaScript gets a function that calls an
+alien callback with the Lisp function's number. It passes only as many arguments
+as the Lisp function takes, since JavaScript expects a function to ignore more. A
+table keeps the Lisp function until a <code>FinalizationRegistry</code> reports that
+JavaScript doesn't have it any more. Engines only report this in the event loop,
+so a script under Node keeps each function that it passes. The two collectors don't know each other's
+references: a handler that refers to the <code>js-object</code> of its own element is never
+freed, unless it is removed from the element.
+</p>
+
+<p>
+<b>Errors and exits.</b> What JavaScript throws is signalled as a <code>js-error</code>. A
+non-local exit through JavaScript's functions is an exception, as it is through
+C's. If JavaScript catches it, <code>js_operate</code> throws it again, and until then
+JavaScript can't call Lisp.
+</p>
+
+<p>
+<b>Events.</b> When no Lisp code runs, JavaScript's event loop calls Lisp functions
+for events, timeouts and promises. An error in one enters the debugger, like that
+of a form at the prompt. Under Node the REPL never returns to the event loop.
+</p>
+
+<p>
+A form that runs for long, such as the main loop of a program with windows, can
+wait for events with <code>serve-js-events</code>. The worker then makes a synchronous
+request, as for a line of input (see <a href="#building">Building and running it</a>), and the page answers it when
+there is an event, or when the time is over. The page numbers its messages and
+keeps each until the worker reports that Lisp has handled it, because it can't
+know whether the worker will read the next one in its event loop or in an answer.
+If a handler makes a non-local exit, the page sends the messages after that one
+again.
+</p>
+
+<p>
+<b>Saved cores.</b> A new process doesn't have the objects of the old one, and using
+one of them signals an error. The strings and functions are passed anew.
+</p>
+
+<p>
+<b>The page's objects.</b> Lisp runs in a worker, but only the page has the DOM. So
+the worker has objects that stand for the page's <code>window</code> and <code>document</code> and for
+what these return. An operation on one goes to the page in a message, and
+<code>page.js</code> does it there.
+</p>
+
+<ul class="org-ul">
+<li>If Lisp needs the result, the worker makes the same synchronous request as for
+a line of input (see <a href="#building">Building and running it</a>), and the page answers it with the result.
+That takes 0.3 ms in Chrome and 0.8 ms in Firefox.</li>
+<li>Lisp doesn't wait when it sets a property, or calls a function that was defined
+with the result type <code>null</code>. These operations are sent together when Lisp
+returns, sleeps or needs a result, or has run for 50 ms, so the browser doesn't
+show a picture that is half drawn. Each takes 1 μs in the worker, and as much
+again in the page. An error is only printed.</li>
+<li>Both sides give their objects numbers, and count how often they have sent
+each. When the other side's object is dead, it returns the number and how often
+it had come. An object is freed when the counts agree, because otherwise the
+number is on its way again. This is in <code>references.js</code>, for both sides.</li>
+<li>Events carry their properties, so a handler doesn't have to ask for them. But
+the page doesn't wait for a handler, so Lisp can't prevent an event's default
+action.</li>
+</ul>
+
+<p>
+Lisp could also run on the page's main thread, where every call would be direct.
+But then a long computation freezes the page, nothing can wait for input, and
+browsers only compile small modules there without returning to the event loop, so
+the core's module would have to be instantiated asynchronously at the start.
+</p>
+</div>
+</div>
+<div id="outline-container-mcclim" class="outline-3">
+<h3 id="mcclim">McCLIM in the page</h3>
+<div class="outline-text-3" id="text-mcclim">
+<p>
+McCLIM shows its windows in the page through a backend of 746 lines in
+<code>src/runtime/wasm/mcclim</code>, and is itself unchanged. The backend uses only
+<code>sb-js</code>. The page is a display, for which McCLIM has an object called a <code>port</code>.
+Each window is a <code>canvas</code> with a title bar, and a menu is one without.
+</p>
+
+<p>
+<b>Drawing.</b> <code>medium.lisp</code> turns each drawing operation of McCLIM into a call of a
+method in <code>page.js</code>, which draws in the canvas. These calls have no result, so
+they are sent to the page together, and a window appears complete. Lisp knows the
+ink, line style, font and clipping region that the canvas has, and only sends
+what changes. The size of a text is measured in the worker, which has the same
+fonts as the page.
+</p>
+
+<p>
+<b>Events.</b> <code>page.js</code> passes the type of an event, the position and the like as
+numbers and strings. It doesn't pass the event itself: the worker can only give
+back objects of the page in its event loop, so they would accumulate while a
+frame runs. There is one thread, so a frame that needs an event waits for it with
+<code>serve-js-events</code>. The form that runs a frame therefore returns when the user
+closes the window, and until then there is no prompt.
+</p>
+
+<p>
+<b>Sizes.</b> McCLIM may change the size of a window while the page's message that the
+user has changed it is on its way. So Lisp counts its own changes, and the page
+sends the last count that it has seen with the size. Lisp ignores a size with an
+old count, because the page sends its size again after each change by Lisp.
+</p>
+
+<p>
+<b>Saved cores.</b> The page's objects don't survive in a core, so a save hook destroys
+the <code>port</code>, and the next frame makes a new one. A core with an application as its
+<code>:toplevel</code> starts in the page and shows its window.
+</p>
+
+<p>
+<b>One file.</b> Loading the page doesn't load McCLIM. <code>(require :mcclim)</code> does, and
+gets <code>mcclim.fasl.gz</code> from the server (see <a href="#building">Building and running it</a>). That is McCLIM with its
+libraries, the backend and seven of McCLIM's examples, 13.1 MB, or 3.8 MB
+compressed. Loading it takes 3.3 to 4 s in Chrome and 4.5 s in Firefox, without
+the download, and then the first window appears after 0.5 s. This makes the file,
+if ASDF finds the source of McCLIM and of its libraries, for instance through
+<code>CL_SOURCE_REGISTRY</code>:
+</p>
+
+<pre class="example" id="orgee783aa">
+SBCL_HOME=obj/sbcl-home obj/wasm-runtime/sbcl.js --no-userinit --no-sysinit \
+  --disable-debugger --load src/runtime/wasm/mcclim/build.lisp \
+  --end-toplevel-options $PWD/obj/mcclim.fasl
+gzip -9 -c obj/mcclim.fasl &gt; obj/wasm-web/mcclim.fasl.gz
+cp obj/mcclim-licenses.txt obj/wasm-web
+</pre>
+
+<p>
+<code>build.lisp</code> also writes the licenses of McCLIM and the libraries, to which the
+page has a link. A fasl only loads in the version of SBCL that compiled it, so a new
+build of the page needs a new file.
+</p>
+
+<p>
+McCLIM's raster image backend runs in the port, too. But it draws each pixel in
+Lisp, which takes 42 to 90 ms for a picture of 640 by 400 pixels with text and
+graphs, and the page would still have to show the picture and send events.
+</p>
+</div>
+</div>
+</div>
+<div id="outline-container-loading" class="outline-2">
+<h2 id="loading">Compiling and loading in the browser</h2>
+<div class="outline-text-2" id="text-loading">
+<p>
+The compiler in the image produces wasm the same way the cross-compiler does,
+so <code>compile</code> and <code>load</code> work in the browser if a new code object can be made
+callable. Only this step is specific to wasm.
+</p>
+
+<p>
+SBCL already has a hook for it: <code>sanctify-for-execution</code>, which native ports
+use to flush the instruction cache. On wasm it asks the runtime to link the
+code object, which only gives its functions their slots. At the next call of
+such a function the runtime builds one module with all the code that has none
+yet, and instantiates it against the same memory and tables (see <a href="#linking">Linking</a>).
+Instantiation is synchronous, which browsers allow for small modules on the
+main thread and for any size in a worker. The engine can free the module when
+all of its code is dead.
+</p>
+
+<p>
+The default of <code>*evaluator-mode*</code> is <code>:compile</code>, as elsewhere, so a toplevel
+form that is more than a call with simple arguments is compiled. With
+<code>:interpret</code>, <code>sb-eval</code> evaluates it and no module is needed.
+</p>
+
+<p>
+Redefinition needs nothing special. The new function has slots of its own, and
+takes the slot of its name in the table of names. The old function's slots go
+to new code once the collector finds its code dead.
+</p>
+</div>
+</div>
+<div id="outline-container-status" class="outline-2">
+<h2 id="status">Status</h2>
+<div class="outline-text-2" id="text-status">
+</div>
+<div id="outline-container-checked" class="outline-3">
+<h3 id="checked">What was checked</h3>
+<div class="outline-text-3" id="text-checked">
+<p>
+Besides the regression suite, these were run on the saved core.
+</p>
+
+<p>
+In Chrome and in Firefox, 73 checks of the page run after each change that is
+installed: evaluation, contribs, the debugger, reading input, timers, events,
+output that doesn't end, <code>exit</code> and restart, saving an image and starting it,
+missing files, and visits without a connection. Another 16 use McCLIM with the
+mouse and the keyboard. Safari is untested. In Chromium these
+were also tried:
+</p>
+
+<ul class="org-ul">
+<li>Definitions, CLOS, <code>format</code>, bignums and text outside ASCII; <code>disassemble</code>,
+<code>time</code> and <code>describe</code>.</li>
+<li>The debugger: an error shows the frame and its source form, and <code>backtrace</code>,
+<code>down</code>, <code>list-locals</code>, evaluation in a frame, <code>source</code>, <code>step</code> and the
+restarts work, those that ask for a value too. <code>read-line</code> and <code>y-or-n-p</code>
+wait for an answer.</li>
+<li>Freeing code that is compiled and dropped.</li>
+</ul>
+
+<p>
+Only under Node:
+</p>
+
+<ul class="org-ul">
+<li>A stress test with the nursery set to 400 KB, across compilation, error
+handling, hash tables and tree building.</li>
+<li>Code that only the stack refers to survives a mark-only GC: a running
+function, its caller, one that is allocating, one that is unwinding, an error
+handler.</li>
+<li><code>disassemble</code> of 1,111 functions picked across the core.</li>
+<li>1,821 runs of functions with local functions, closures, optional and keyword
+arguments, floats, multiple values and non-local exits. They are compiled
+with several policies, and run again with a GC, a breakpoint or a full stack
+in the middle, and have to return the same.</li>
+<li>A core with another build's ID is refused.</li>
+</ul>
+</div>
+</div>
+<div id="outline-container-suite" class="outline-3">
+<h3 id="suite">Regression suite</h3>
+<div class="outline-text-3" id="text-suite">
+<p>
+SBCL's regression suite runs file by file under Node: 373 Lisp files and 49
+shell tests. All Lisp files run to their end. 8,382 tests pass, 5 fail and 23
+are expected failures. 35 of the shell tests pass. Of the others, five need an
+executable core, three files of a native build and one a shared library, and
+five fail for other reasons.
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-right">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">Why tests fail</th>
+<th scope="col" class="org-right">Tests</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left">a C function that isn't linked</td>
+<td class="org-right">1</td>
+</tr>
+
+<tr>
+<td class="org-left">a file of a native build</td>
+<td class="org-right">1</td>
+</tr>
+
+<tr>
+<td class="org-left">the owner of a file</td>
+<td class="org-right">1</td>
+</tr>
+
+<tr>
+<td class="org-left">allocation information in <code>sb-introspect</code></td>
+<td class="org-right">1</td>
+</tr>
+
+<tr>
+<td class="org-left">an optional argument that the debugger doesn't know of</td>
+<td class="org-right">1</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+None of the expected failures is marked for wasm itself. Eight tests need
+floating-point traps, and the others fail on other backends too.
+</p>
+</div>
+</div>
+<div id="outline-container-measurements" class="outline-3">
+<h3 id="measurements">Measurements</h3>
+<div class="outline-text-3" id="text-measurements">
+<p>
+Times are in milliseconds, the least of several runs on an arm64 Mac with 8 GB.
+Native SBCL is version 2.6.11 on the same machine. The ratio is that of Chrome
+to it.
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-right">
+
+<col  class="org-right">
+
+<col  class="org-right">
+
+<col  class="org-right">
+
+<col  class="org-right">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">Program</th>
+<th scope="col" class="org-right">Node</th>
+<th scope="col" class="org-right">Chrome</th>
+<th scope="col" class="org-right">Firefox</th>
+<th scope="col" class="org-right">Native</th>
+<th scope="col" class="org-right">Ratio</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left"><code>(fib 25)</code>, generic arithmetic</td>
+<td class="org-right">0.83</td>
+<td class="org-right">0.66</td>
+<td class="org-right">1.90</td>
+<td class="org-right">1.36</td>
+<td class="org-right">0.5</td>
+</tr>
+
+<tr>
+<td class="org-left"><code>(fib 25)</code>, fixnums</td>
+<td class="org-right">0.36</td>
+<td class="org-right">0.27</td>
+<td class="org-right">0.57</td>
+<td class="org-right">0.44</td>
+<td class="org-right">0.6</td>
+</tr>
+
+<tr>
+<td class="org-left"><code>(tak 18 12 6)</code></td>
+<td class="org-right">0.19</td>
+<td class="org-right">0.16</td>
+<td class="org-right">0.44</td>
+<td class="org-right">0.47</td>
+<td class="org-right">0.3</td>
+</tr>
+
+<tr>
+<td class="org-left">7 queens</td>
+<td class="org-right">0.06</td>
+<td class="org-right">0.05</td>
+<td class="org-right">0.15</td>
+<td class="org-right">0.17</td>
+<td class="org-right">0.3</td>
+</tr>
+
+<tr>
+<td class="org-left">Sort 20,000</td>
+<td class="org-right">3.50</td>
+<td class="org-right">3.48</td>
+<td class="org-right">4.14</td>
+<td class="org-right">4.19</td>
+<td class="org-right">0.8</td>
+</tr>
+
+<tr>
+<td class="org-left">Mandelbrot 64 × 64, double-float</td>
+<td class="org-right">0.16</td>
+<td class="org-right">0.16</td>
+<td class="org-right">0.20</td>
+<td class="org-right">0.18</td>
+<td class="org-right">0.9</td>
+</tr>
+
+<tr>
+<td class="org-left">Hash table, 20,000 keys</td>
+<td class="org-right">0.69</td>
+<td class="org-right">0.66</td>
+<td class="org-right">1.02</td>
+<td class="org-right">0.97</td>
+<td class="org-right">0.7</td>
+</tr>
+
+<tr>
+<td class="org-left">100,000 conses</td>
+<td class="org-right">0.37</td>
+<td class="org-right">0.35</td>
+<td class="org-right">0.34</td>
+<td class="org-right">0.29</td>
+<td class="org-right">1.2</td>
+</tr>
+
+<tr>
+<td class="org-left">Sieve to 100,000</td>
+<td class="org-right">0.34</td>
+<td class="org-right">0.30</td>
+<td class="org-right">0.47</td>
+<td class="org-right">0.35</td>
+<td class="org-right">0.9</td>
+</tr>
+
+<tr>
+<td class="org-left">2,000 <code>format</code> calls</td>
+<td class="org-right">0.20</td>
+<td class="org-right">0.22</td>
+<td class="org-right">0.27</td>
+<td class="org-right">0.11</td>
+<td class="org-right">2.0</td>
+</tr>
+
+<tr>
+<td class="org-left">100,000 generic calls with readers</td>
+<td class="org-right">2.17</td>
+<td class="org-right">2.44</td>
+<td class="org-right">3.32</td>
+<td class="org-right">1.42</td>
+<td class="org-right">1.7</td>
+</tr>
+
+<tr>
+<td class="org-left">Compile 10 small functions</td>
+<td class="org-right">6.16</td>
+<td class="org-right">5.26</td>
+<td class="org-right">7.96</td>
+<td class="org-right">2.68</td>
+<td class="org-right">2.0</td>
+</tr>
+
+<tr>
+<td class="org-left">1000!</td>
+<td class="org-right">0.11</td>
+<td class="org-right">0.11</td>
+<td class="org-right">0.14</td>
+<td class="org-right">0.05</td>
+<td class="org-right">2.2</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+Node 24 only follows branch hints with <code>--experimental-wasm-branch-hinting</code>;
+the browsers here know them, and Chrome uses them. With the hints, 80 programs
+under Node take this much of the time that they take in native SBCL:
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-right">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">Programs</th>
+<th scope="col" class="org-right">Time</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left">Function calls</td>
+<td class="org-right">0.81</td>
+</tr>
+
+<tr>
+<td class="org-left">Non-local exits, special variables</td>
+<td class="org-right">1.10</td>
+</tr>
+
+<tr>
+<td class="org-left">Generic arithmetic</td>
+<td class="org-right">0.71</td>
+</tr>
+
+<tr>
+<td class="org-left">Bignums and ratios</td>
+<td class="org-right">1.10</td>
+</tr>
+
+<tr>
+<td class="org-left">Declared numbers and arrays</td>
+<td class="org-right">0.94</td>
+</tr>
+
+<tr>
+<td class="org-left">Lists and allocation</td>
+<td class="org-right">0.92</td>
+</tr>
+
+<tr>
+<td class="org-left">Larger programs</td>
+<td class="org-right">1.16</td>
+</tr>
+
+<tr>
+<td class="org-left">Sequences, strings, hash tables</td>
+<td class="org-right">1.00</td>
+</tr>
+
+<tr>
+<td class="org-left">Printing and reading</td>
+<td class="org-right">1.32</td>
+</tr>
+
+<tr>
+<td class="org-left">CLOS and structures</td>
+<td class="org-right">1.05</td>
+</tr>
+
+<tr>
+<td class="org-left"><code>eval</code> and <code>compile</code></td>
+<td class="org-right">2.22</td>
+</tr>
+
+<tr>
+<td class="org-left">All 80 programs</td>
+<td class="org-right">1.01</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+The compiler is slower because its work is spread over thousands of small
+functions, which V8 doesn't inline. For these its machine code has 2.4 times as
+many instructions as native code. A fifth of them move values between registers
+and the engine's stack, since no register keeps its value across a call. On
+arm64 a call through the table of names takes 9 instructions, and entering and
+leaving a function about 12. Loading a field takes two, because one
+instruction can't add both the start of the memory and an offset. A small
+<code>compile</code> also needs a module, which takes 11% of the time.
+</p>
+
+<p>
+A non-local exit takes 0.01 μs for a <code>throw</code> to a <code>catch</code> one call up, and
+0.12 μs for <code>handler-case</code> around <code>error</code>. As wasm exceptions, which they were
+at first, these took 0.17 and 0.45 μs, and 0.025 μs more for each frame in
+between. Exits past C functions are still exceptions, because nothing else can
+unwind C's frames, so each function with a catch block or an <code>unwind-protect</code>
+has a handler for them. The handlers take 5 KB in all and no time.
+</p>
+
+<dl class="org-dl">
+<dt>Saved core</dt><dd>26.9 MB, 8.6 MB after gzip.</dd>
+<dt>Cold core</dt><dd>23.3 MB, 7.5 MB after gzip.</dd>
+<dt>Module made from the saved core</dt><dd>11.0 MB, with 32,505 functions: 25,687 of
+the code objects, 6,790 trampolines of names and one that they share, 9
+assembly routines, and 18 of the module's own. Native SBCL on arm64 has 11.7
+MB of code.</dd>
+<dt>C runtime</dt><dd>0.39 MB of wasm and 0.09 MB of JavaScript, both written by
+Emscripten. Under Node there is 0.03 MB more of JavaScript for the I/O thread.</dd>
+<dt>Start</dt><dd>0.1 to 0.2 s in the page from the core in memory to the first
+prompt; 0.1 s for a whole <code>--eval</code> run under Node. The cold core, which runs
+cold init each time, takes 0.5 s.</dd>
+<dt>Collection</dt><dd>1 ms or less for the nursery, 1.4 ms for <code>(gc :full t)</code> right
+after the start, and 13 ms for a mark-only GC.</dd>
+<dt>Build</dt><dd>2 to 2.5 minutes for all of <code>make-wasm.sh</code> with the contribs.</dd>
+</dl>
+
+<p>
+The 10.7 MB of function bodies in the core's module are made of these
+instructions:
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-right">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">Instructions</th>
+<th scope="col" class="org-right">Share</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left">Reading a local</td>
+<td class="org-right">24.7%</td>
+</tr>
+
+<tr>
+<td class="org-left">Constants</td>
+<td class="org-right">18.7%</td>
+</tr>
+
+<tr>
+<td class="org-left">Loads and stores</td>
+<td class="org-right">16.6%</td>
+</tr>
+
+<tr>
+<td class="org-left">Blocks and branches</td>
+<td class="org-right">10.1%</td>
+</tr>
+
+<tr>
+<td class="org-left">Calls of Lisp functions, with the test for an exit</td>
+<td class="org-right">7.1%</td>
+</tr>
+
+<tr>
+<td class="org-left">PCs of calls, with the store</td>
+<td class="org-right">6.6%</td>
+</tr>
+
+<tr>
+<td class="org-left">Setting a local</td>
+<td class="org-right">4.9%</td>
+</tr>
+
+<tr>
+<td class="org-left">Arithmetic and tests</td>
+<td class="org-right">4.7%</td>
+</tr>
+
+<tr>
+<td class="org-left">Calls of <code>REENTER</code> in the stack check</td>
+<td class="org-right">4.2%</td>
+</tr>
+
+<tr>
+<td class="org-left">Calls of the runtime's and the module's own functions</td>
+<td class="org-right">1.7%</td>
+</tr>
+
+<tr>
+<td class="org-left">Declarations of locals</td>
+<td class="org-right">0.7%</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<div id="outline-container-wecl" class="outline-3">
+<h3 id="wecl">Compared with WECL</h3>
+<div class="outline-text-3" id="text-wecl">
+<p>
+WECL is ECL compiled to WebAssembly. Code entered in its page is run by ECL's
+bytecode compiler, where this port compiles to wasm. Both ran on the same idle
+M2, this port in Chrome 159 and WECL, as published on 2025-08-21 with ECL
+24.5.10, in Chromium 156. Times are the least of three, in milliseconds; the
+native columns are for scale.
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-right">
+
+<col  class="org-right">
+
+<col  class="org-right">
+
+<col  class="org-right">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">Program</th>
+<th scope="col" class="org-right">This port</th>
+<th scope="col" class="org-right">WECL</th>
+<th scope="col" class="org-right">Native SBCL</th>
+<th scope="col" class="org-right">Native ECL through C</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left">(fib 25)</td>
+<td class="org-right">0.66</td>
+<td class="org-right">368</td>
+<td class="org-right">1.4</td>
+<td class="org-right">4.0</td>
+</tr>
+
+<tr>
+<td class="org-left">(fib 25), fixnums</td>
+<td class="org-right">0.27</td>
+<td class="org-right">368</td>
+<td class="org-right">0.44</td>
+<td class="org-right">2.5</td>
+</tr>
+
+<tr>
+<td class="org-left">tak 18 12 6</td>
+<td class="org-right">0.16</td>
+<td class="org-right">104</td>
+<td class="org-right">0.47</td>
+<td class="org-right">0.6</td>
+</tr>
+
+<tr>
+<td class="org-left">7 queens</td>
+<td class="org-right">0.05</td>
+<td class="org-right">410</td>
+<td class="org-right">0.17</td>
+<td class="org-right">0.2</td>
+</tr>
+
+<tr>
+<td class="org-left">Sort 20,000</td>
+<td class="org-right">3.5</td>
+<td class="org-right">67</td>
+<td class="org-right">4.2</td>
+<td class="org-right">9.9</td>
+</tr>
+
+<tr>
+<td class="org-left">Mandelbrot 64 × 64, double-float</td>
+<td class="org-right">0.16</td>
+<td class="org-right">598</td>
+<td class="org-right">0.18</td>
+<td class="org-right">27.5</td>
+</tr>
+
+<tr>
+<td class="org-left">Hash table, 20,000 keys</td>
+<td class="org-right">0.66</td>
+<td class="org-right">87</td>
+<td class="org-right">0.97</td>
+<td class="org-right">3.7</td>
+</tr>
+
+<tr>
+<td class="org-left">100,000 conses</td>
+<td class="org-right">0.35</td>
+<td class="org-right">105</td>
+<td class="org-right">0.29</td>
+<td class="org-right">1.5</td>
+</tr>
+
+<tr>
+<td class="org-left">Sieve to 100,000</td>
+<td class="org-right">0.30</td>
+<td class="org-right">14,068</td>
+<td class="org-right">0.35</td>
+<td class="org-right">3.5</td>
+</tr>
+
+<tr>
+<td class="org-left">2,000 format calls</td>
+<td class="org-right">0.22</td>
+<td class="org-right">21</td>
+<td class="org-right">0.11</td>
+<td class="org-right">5.8</td>
+</tr>
+
+<tr>
+<td class="org-left">100,000 generic calls with readers</td>
+<td class="org-right">2.4</td>
+<td class="org-right">334</td>
+<td class="org-right">1.4</td>
+<td class="org-right">12.4</td>
+</tr>
+
+<tr>
+<td class="org-left">Compile 10 small functions</td>
+<td class="org-right">5.3</td>
+<td class="org-right">8.0</td>
+<td class="org-right">2.7</td>
+<td class="org-right">not run</td>
+</tr>
+
+<tr>
+<td class="org-left">1000!</td>
+<td class="org-right">0.11</td>
+<td class="org-right">49</td>
+<td class="org-right">0.05</td>
+<td class="org-right">0.2</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+A <code>go</code> in WECL's bytecode takes about 50 µs, where a turn of <code>dotimes</code> takes
+1.5 µs; that is what slows the sieve, queens and 1000!. Lisp code compiled
+through C on another machine and linked into WECL would be much faster than
+this; it was not measured. With the runtime, the core and the contribs this
+port's page downloads 10.1 MB, and WECL's about 9.6 MB.
+</p>
+</div>
+</div>
+<div id="outline-container-size" class="outline-3">
+<h3 id="size">Size of the port</h3>
+<div class="outline-text-3" id="text-size">
+<dl class="org-dl">
+<dt>Backend (<code>src/compiler/wasm</code>, <code>src/assembly/wasm</code>)</dt><dd>11,586 lines.</dd>
+<dt>Shared Lisp code</dt><dd>1,275 lines added and 797 removed in 83 files.
+<code>debug-int.lisp</code> has 203 of the additions, <code>target-unicode.lisp</code> 120 and
+<code>debug-dump.lisp</code> 90. Another 716 are in four files that only wasm has.</dd>
+<dt>C runtime</dt><dd>about 6,800 lines added in 38 files, 6,600 of them in files that
+only wasm has, and 1,056 lines of JavaScript in <code>io.js</code> and <code>javascript.js</code>.</dd>
+<dt>Contrib <code>sb-js</code></dt><dd>619 lines, and a README of 87.</dd>
+<dt>McCLIM's backend</dt><dd>746 lines of Lisp, 367 of JavaScript, and 84 that build the
+fasl.</dd>
+<dt>Page and build scripts</dt><dd>1,236 lines of HTML, 646 in four other scripts,
+and 265 in <code>make-wasm.sh</code> and the scripts that it uses.</dd>
+<dt>Tests</dt><dd>about 4,100 lines in 38 files, 2,500 of them in <code>wasm.impure.lisp</code>.</dd>
+</dl>
+</div>
+</div>
+<div id="outline-container-building" class="outline-3">
+<h3 id="building">Building and running it</h3>
+<div class="outline-text-3" id="text-building">
+<p>
+<code>make-wasm.sh</code> at the top of the tree does the whole build. It needs a host
+SBCL and Emscripten (<code>emcc</code> in the PATH or in <code>~/emsdk</code>; 7.0.5 was used).
+</p>
+
+<pre class="example" id="orgb501d78">
+SBCL_HOST=sbcl ./make-wasm.sh
+obj/wasm-runtime/sbcl.js --no-userinit --no-sysinit
+obj/wasm-runtime/sbcl.js --core obj/xbuild/wasm.core --noinform \
+  --no-userinit --no-sysinit &lt; forms.lisp
+python3 -m http.server --directory obj/wasm-web
+</pre>
+
+<p>
+The script cross-compiles the system and builds the runtime for Node and for a
+worker. Then the cold core compiles the warm files under Node, and a second
+run loads them and saves <code>obj/wasm-runtime/sbcl.core</code>, which the runtime finds
+beside itself. At the end the script builds the contribs, compresses the core
+for the page, and exports this document if there is an Emacs. It uses the Node
+that comes with Emscripten.
+</p>
+
+<p>
+The second line above starts the REPL on the saved core, the third feeds forms
+to the cold core, and the fourth serves the page. <code>sbcl.js</code> names Emscripten's
+Node in its first line, so that it can be run as a program. The page loads the
+contribs from <code>contrib.bin.gz</code>, which the script doesn't make: a line of JSON
+with the name and size of each file, then the files, all compressed with gzip.
+It doesn't have <code>sb-grovel</code>, <code>sb-bsd-sockets</code> and <code>sb-simple-streams</code>, which
+are of no use there. <code>sb-grovel</code> compiles C programs with <code>emcc</code> and runs them
+under Node when <code>sb-posix</code> and <code>sb-bsd-sockets</code> are built.
+</p>
+
+<p>
+If <code>(require :name)</code> finds no such contrib, the worker asks the server for
+<code>name.fasl.gz</code>, beside the page. Loading a file is synchronous, and only
+asynchronous code can expand it, so the service worker does that.
+</p>
+
+<p>
+<b>With SLIME.</b> Emacs can start the build under Node like any other Lisp, if TREE
+is the directory of the source tree. The REPL, the debugger, <code>slime-interrupt</code>
+and compiling from a buffer work.
+</p>
+
+<div class="org-src-container">
+<pre class="src src-emacs-lisp">(push '(wasm ("TREE/obj/wasm-runtime/sbcl.js")
+             :env ("SBCL_HOME=TREE/obj/sbcl-home"))
+      slime-lisp-implementations)
+</pre>
+</div>
+
+<p>
+The script also writes the build ID, which the runtime compares with the one
+in a core before starting it. It is <code>wasm-</code> and the commit hash, with a hash
+of the uncommitted changes when there are any, and names neither the machine
+nor the user, since the build is published. In the page, the worker also
+compares a hash of the runtime and the core, so an image opens only in the
+build that saved it.
+</p>
+
+<p>
+The page runs Lisp in a worker. It posts each form as a string, the worker
+calls the runtime's <code>wasm_eval</code>, and output comes back as messages, so a long
+evaluation does not freeze the page.
+</p>
+
+<p>
+For debugging under Node, the environment variable <code>SBCL_WASM_NAMES=1</code> names the
+functions in the core's module for the engine's profiler and stack traces.
+</p>
+
+<p>
+Under Node a saved core's start function runs the toplevel REPL. In the page
+an image saved without a toplevel function of its own returns to the runtime
+once it is reinitialized, and the page sends it one form at a time through
+<code>wasm_eval</code>. When Lisp waits for input, in the debugger for instance, the
+runtime makes a synchronous request, which a service worker holds until the
+page passes on the line that was typed. <code>SBCL_WASM_RETURN_TO_HOST=1</code> selects
+the page's way of starting under Node, which is how it is tested from the
+command line. The process then ends when JavaScript's event loop has nothing left
+to do.
+</p>
+</div>
+</div>
+<div id="outline-container-limits" class="outline-3">
+<h3 id="limits">Known limits</h3>
+<div class="outline-text-3" id="text-limits">
+<ul class="org-ul">
+<li>Dead code is freed only by a mark-only GC, which follows every 1,024 new code
+objects. Until then its memory isn't freed.</li>
+<li>Breakpoints and stepping have no effect in frames older than the last call
+of Lisp by C until something exits to them. Newer frames go on in the
+interpreter. Setting a variable in the debugger has an effect only at a
+breakpoint or in code compiled with <code>debug</code> 2 or more.</li>
+<li>The page needs a service worker to wait for input. In a browser that has
+none, as in some private windows, an error prints its report and returns to
+the prompt. There Lisp also can't get results from the page's objects.</li>
+<li>Not built are the contribs for shared libraries (<code>sb-gmp</code>, <code>sb-mpfr</code>,
+<code>sb-capstone</code>), <code>sb-sprof</code>, which needs <code>SIGPROF</code>, and <code>sb-simd</code>.</li>
+<li>Only C functions that are in the runtime's symbol table can be called, and
+<code>load-shared-object</code> fails.</li>
+<li><code>getpwnam</code> and similar functions find no users and groups, since Emscripten's
+libc doesn't read <code>/etc/passwd</code>.</li>
+<li>What doesn't work with sockets and child processes is under <a href="#io">Sockets, pipes and other processes</a>.</li>
+<li>Alien callbacks can't take or return structures by value, as on RISC-V.</li>
+<li><code>save-lisp-and-die</code> can't make an executable.</li>
+<li>The heap has 256 MB, which is set when the runtime is built. A larger
+<code>--dynamic-space-size</code> stops the runtime at the start.</li>
+<li>Recursion is shallow in a page: about 2,000 calls of a small function in
+Chromium, whose workers have a stack of 500 KB, and 5,000 in Firefox. 200 KB
+are kept for handling the error (see <a href="#deep-recursion">Deep recursion</a>).</li>
+<li>There are no float traps, as on RISC-V: <code>(/ 1.0 0.0)</code> returns infinity.</li>
+<li>The page evaluates one form at a time, and only restarting Lisp stops a form
+that doesn't return (see <a href="#interrupting">Interrupting a form in the page</a>).</li>
+</ul>
+</div>
+</div>
+</div>
+<div id="outline-container-alternatives" class="outline-2">
+<h2 id="alternatives">Alternatives considered</h2>
+<div class="outline-text-2" id="text-alternatives">
+<p>
+No earlier SBCL port to WebAssembly was found. The only public discussion is a
+2020
+<a href="https://groups.google.com/g/sbcl-devel/c/f98Yg4UpK8Q/m/qa1yCFytAwAJ">sbcl-devel
+thread</a> about WasmGC's 31-bit immediates, which ended with wasm judged an
+unlikely route.
+</p>
+
+<dl class="org-dl">
+<dt>Interpret bytecode</dt><dd><a href="https://ecl.common-lisp.dev/posts/ECL-2399-release.html">ECL</a> does this
+since 23.9.9, and
+<a href="https://turtleware.eu/posts/Using-Common-Lisp-from-inside-the-Browser.html">WECL</a>.
+ECL's native compiler goes through C, so only its bytecode compiler runs in
+the browser. SBCL has no bytecode compiler.</dd>
+<dt>WasmGC, objects that the engine allocates and collects</dt><dd><a href="https://files.spritely.institute/docs/guile-hoot/latest/Status.html">Guile
+Hoot</a>, wasm_of_ocaml and Kotlin/Wasm do this. It replaces lowtags,
+widetags, raw memory access, address-based hashing and genesis's memory
+image. That is a new implementation of SBCL's object system, not a port.
+Fixnums drop to 31 bits.</dd>
+<dt>Wasm calls, a shadow stack for roots, and exceptions for unwinding</dt><dd>This
+is what most languages based on LLVM do. The port uses wasm calls. With
+exceptions, non-local exits took 3 to 13 times as long. A shadow stack has
+only the roots, but the debugger needs more.</dd>
+<dt>The Lisp stack in linear memory, and a PC dispatch in each function</dt><dd><a href="https://raw.githubusercontent.com/golang/go/master/src/cmd/internal/obj/wasm/wasmobj.go">Go</a>
+does this, and so did the first version of the port, see below.</dd>
+<dt>No IR2: emit wasm straight from IR1</dt><dd>IR2 is where SBCL picks
+representations and VOP templates from derived types. Without it, unboxed
+arithmetic and every inline operation would have to be derived again. Wasm
+engines allocate registers for locals anyway, so pack costs nothing at run
+time, and it finds what has to be saved over calls.</dd>
+</dl>
+
+<p>
+Generating modules at run time against a shared memory and table is
+established practice:
+<a href="https://wingolog.org/archives/2022/08/18/just-in-time-code-generation-within-webassembly">Wingo's
+2022 write-up</a> describes the scheme used here, and v86, the .NET jiterpreter
+and QEMU's wasm backend all do it.
+</p>
+</div>
+<div id="outline-container-first-version" class="outline-3">
+<h3 id="first-version">The first version: tail calls only</h3>
+<div class="outline-text-3" id="text-first-version">
+<p>
+In the first version every call and return was a tail call, and the engine's
+call stack stayed one frame deep. A native <code>call_indirect</code> keeps return
+addresses on that stack, which Lisp can't scan, unwind, switch or resume.
+Non-local exits need wasm exceptions or a test after every call, and the
+engine's stack limits how deep recursion goes.
+</p>
+
+<p>
+The cost of tail calls was measured before choosing them, with <code>(fib 35)</code>
+written by hand (30 million calls) in V8:
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-left">
+
+<col  class="org-right">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">Variant</th>
+<th scope="col" class="org-left">Time</th>
+<th scope="col" class="org-right">Relative</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left">Plain wasm recursion, no Lisp frame</td>
+<td class="org-left">57 ms</td>
+<td class="org-right">0.27</td>
+</tr>
+
+<tr>
+<td class="org-left"><code>call_indirect</code>, Lisp frame in linear memory</td>
+<td class="org-left">210 ms</td>
+<td class="org-right">1.00</td>
+</tr>
+
+<tr>
+<td class="org-left">Tail calls, frame pointers in wasm globals</td>
+<td class="org-left">303 ms</td>
+<td class="org-right">1.44</td>
+</tr>
+
+<tr>
+<td class="org-left">Tail calls, frame pointers as parameters (first version)</td>
+<td class="org-left">256 ms</td>
+<td class="org-right">1.22</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+22% seemed acceptable. For compiled code the cost was much higher, because
+after each call a function was entered again, dispatched to the return point
+and loaded its registers from memory. The code for that was also most of the
+image.
+</p>
+
+<p>
+The objections to wasm calls hold if the state of a call is only on the
+engine's stack. With a Lisp frame in linear memory as well, the debugger and
+GC find the same as before, but a function isn't left and entered again at
+each call. That change made calls about a third faster in compiled code, the
+generic calls twice as fast and the compiler more than twice. What it costs:
+</p>
+
+<ul class="org-ul">
+<li>Recursion can't go as deep, because it uses the engine's call stack too. Its
+size depends on the engine and can only be found by trying, which the
+runtime does when it starts. A frame there takes about 128 bytes plus 8 for
+each local. Lisp frames are made at least an eighth as large, so that the
+check of the control stack limit protects both.</li>
+<li>An internal error is a call, and compiled code can't go on after it. If a
+restart wants that, the interpreter finishes the function.</li>
+</ul>
+</div>
+</div>
+<div id="outline-container-variants" class="outline-3">
+<h3 id="variants">Variants that were tried</h3>
+<div class="outline-text-3" id="text-variants">
+<p>
+<b>A runtime in JavaScript.</b> The first runtime was written in JavaScript, and
+got through about 2,000 Lisp calls of cold init. Every libc function, the
+allocator and the collector would have had to be written again.
+</p>
+
+<p>
+<b>Calls by name through the fdefn.</b> Such a call loads the fdefn from the code's
+constants and the entry from the fdefn. The code was 7.8% larger than with the
+table of names, and a <code>fib</code> written by hand took about 20% more time.
+</p>
+
+<p>
+<b>One wasm function for each code object.</b> This came before the functions of
+<a href="#functions">The wasm functions of a component</a>. All parameters of a full call were passed in a local call too,
+which went through a dispatch at the start of the function, with the case to
+enter at in the high bits of <code>nargs</code>. Only integers could be passed in
+parameters, and a simple-fun other than the first one couldn't be in the table
+of names. The core was 220 KB larger, and 30 KB smaller after gzip. Times
+under Node, with fixnum declarations:
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-left">
+
+<col  class="org-left">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">&#xa0;</th>
+<th scope="col" class="org-left">One function</th>
+<th scope="col" class="org-left">A function for each</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left"><code>(fib 32)</code> as a local or global function</td>
+<td class="org-left">14.6 ms</td>
+<td class="org-left">12.4 ms</td>
+</tr>
+
+<tr>
+<td class="org-left">The same recursion with eight arguments</td>
+<td class="org-left">33.0 ms</td>
+<td class="org-left">26.7 ms</td>
+</tr>
+
+<tr>
+<td class="org-left">The same with a double float as an argument</td>
+<td class="org-left">29.6 ms</td>
+<td class="org-left">26.5 ms</td>
+</tr>
+
+<tr>
+<td class="org-left">Walking a tree with a local function</td>
+<td class="org-left">5.7 ms</td>
+<td class="org-left">5.1 ms</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+<b>A stack check that returns into a local function.</b> At first, a local function
+that found the stack full called a function of the runtime, which polled and
+returned. If that had raised the limit, the local function called itself and
+then lowered the limit again. This needed no reentries, so the code was 9 KB
+smaller, but it was a second mechanism beside <code>REENTER</code>, with six more
+functions in each module. The recursions above took 7 to 27% more time. Without
+inlining it is 8 to 15%, because V8 had to save what is live around the call.
+The rest is that V8 inlines more in a module with fewer large functions.
+</p>
+
+<p>
+<b>No return PC in the frame.</b> The runtime would have to find where the callers
+are in the engine's stack traces. <code>Error.captureStackTrace</code> in V8 has no
+position for some calls in optimized code, and Firefox's traces end after 126
+frames. For the same reason errors pass their PC, and stack checks a slot.
+</p>
+
+<p>
+<b>The return PC as a parameter, stored by the callee.</b> This is what arm64 does.
+As one more parameter it made the engine's code only 0.25% smaller, since the
+callers still have the constants, and loops of calls took up to 8% more time.
+(On arm64, V8 passes only six integer parameters in registers.) In place of
+<code>lexenv</code>, which was a parameter then, it made the code 2.3% smaller, but
+call-heavy benchmarks took 1.6% more instructions, and CLOS dispatch 5% more.
+A store costs about the same in the callee as in the caller, but there are
+more of them: a function that is reached by a tail call stores the return PC
+again, although it is already in the frame.
+</p>
+
+<p>
+<b>Only the case, in the caller's frame.</b> Each function would have its own PC in
+its frame. Frames can then only be found from the oldest up, and functions
+that move the stack pointer, tail calls and errors at a function's entry each
+need a rule of their own. It saves 11 KB more of the download than leaving out
+the frame pointer does, and no time.
+</p>
+
+<p>
+<b>Code offsets in the debug info.</b> On other platforms the PCs in the debug info
+are offsets in the code. Here they are cases. With offsets, 26 of the 70 wasm
+conditionals in the debugger could go. But a call or an error that has the next
+case takes no byte for it, and an offset takes one or two, so the packed debug
+info was 112 KB (4%) larger, and the download 71 KB. Finding the offset for a
+return PC takes time, too: a handled type error took 14% longer, and a
+backtrace of 20 frames at least 20%.
+</p>
+
+<p>
+<b>Code that the runtime completes.</b> In one variant the code object had no
+stores of return PCs and no PCs for errors, and the runtime inserted them when
+it built the module. The download was about 200 KB smaller. In another, one
+made-up opcode stood for a whole call or function entry, and the runtime
+expanded it. That saved 10% of the code after gzip, but better compression
+saves more: with xz the same code is 26% smaller. In both the engine got as
+much wasm as before, <code>disassemble</code> didn't show the code that runs, and the
+runtime and the interpreter for breakpoints both had to do the expansion.
+</p>
+
+<p>
+<b>Function types by number of arguments.</b> All full calls have the same five
+parameters, and pass 0 for those that they don't need. In a prototype an entry
+point with zero to three required arguments and no others had only those and
+the frame as parameters, and didn't check their number. There was a table of
+names and one of code for each of the four types, and those for the general
+type. If the caller and the function had different types, the call found a
+shared function in the table, which passed the number of arguments on or
+checked it.
+</p>
+
+<p>
+Of the 70,608 calls by name in the core 95% went straight to a function of
+their type. The code was 3.7% smaller, but compressed worse, so the download
+was 68 KB (0.8%) larger. Eleven benchmarks took up to 6% fewer instructions,
+and <code>fib</code> the same time. But <code>funcall</code> of a function with <code>&amp;optional</code> took twice
+as long, and of a generic function 1.5 times. <code>apply</code> took 30% more
+instructions. A call that was compiled before its <code>&amp;optional</code> function was
+defined took 142 instructions instead of 60, and so did calls after such a
+redefinition. Lisp took 9 ms more to start and 14 MB more memory, mostly for
+the tables. To avoid the slower calls, each function would need a second entry
+point.
+</p>
+
+<p>
+<b>A fourth argument in a parameter.</b> 90% of the full calls in the core pass at
+most three arguments. They would have to pass one more 0, which costs 1.2
+instructions on arm64. A call with four arguments would take 5.4 instructions
+fewer, but there are too few of those to make up for it.
+</p>
+
+<p>
+<b>More registers.</b> With 48 registers instead of 20, the core has 10,400 fewer
+loads from frames, 29% of them. But no program got faster, as V8 has to put the
+locals in its own frame then, and the core grew by 36 KB, because an error has
+to store the registers for which its call has no parameter.
+</p>
+
+<p>
+<b>Addresses of constants in the code.</b> Constants are loaded from the code
+object. Code doesn't move, but the constants do, so GC would have to change
+the module. For constants in static space, which don't move, there was no gain
+that could be measured, and at most 45 KB less code.
+</p>
+
+<p>
+<b>Allocation in functions of the runtime.</b> Modules would be smaller if they
+imported <code>cons</code> and the others instead of having them. But V8 only inlines
+functions of the same module: a cons takes 2.2 ns now, and 3.0 ns with a call.
+</p>
+
+<p>
+<b>Jump tables.</b> A <code>br_table</code> for <code>case</code> was slower than a chain of tests up to
+about 12 keys, and faster from 16 on. Only a few functions have so many, and
+the code got larger after compression. But if the results of a <code>case</code> are
+constants, they are looked up in a vector, from 8 integers or 12 symbols on.
+</p>
+
+<p>
+<b>Vector instructions for products of bignums.</b> With digits of 28 bits, 250
+products can be added before a carry. Converting the digits takes so long that
+this is slower than the loop with four carries up to 200 digits, and less than
+10% faster with 1,000.
+</p>
+</div>
+</div>
+<div id="outline-container-hazards" class="outline-3">
+<h3 id="hazards">Hazards of engines</h3>
+<div class="outline-text-3" id="text-hazards">
+<p>
+Known hazards of engines for this design, from published reports:
+</p>
+
+<ul class="org-ul">
+<li>JavaScriptCore doesn't send a function to its optimizing tier when the body
+exceeds about 40,000 bytes
+(<a href="https://github.com/WebKit/WebKit/commit/4bae80081d02">WebKit change</a>).
+The largest function in the core has 27,132 bytes. Large components in user
+code can still have larger ones, since only entry points and local functions
+are wasm functions of their own.</li>
+<li>SpiderMonkey takes a slower path for indirect calls that may cross module
+instances. Code compiled at run time lives in its own instance, so calls
+into and out of it pay that.</li>
+<li>Chrome refuses synchronous compilation of modules over 8 MB on the main
+thread. The core's module must be compiled asynchronously or in a worker;
+the module of a code object is far below the limit.</li>
+<li>V8 can't replace a running function by its optimized code. A loop that is
+entered once stays in the baseline code to its end, where an empty loop takes
+1.85 ns per iteration instead of 0.34. The next call of the function uses the
+optimized code.</li>
+<li>The engine must have tail calls, several results, exceptions, and references
+that can't be null. Chrome and Firefox do. The exceptions are the older
+instructions <code>try</code> and <code>catch</code>, which newer versions of the standard replace
+by <code>try_table</code>.</li>
+</ul>
+</div>
+</div>
+</div>
+<div id="outline-container-open-designs" class="outline-2">
+<h2 id="open-designs">Designs that aren't built</h2>
+<div class="outline-text-2" id="text-open-designs">
+</div>
+<div id="outline-container-direct" class="outline-3">
+<h3 id="direct">Direct calls in the core</h3>
+<div class="outline-text-3" id="text-direct">
+<p>
+The functions of the core could call each other directly instead of through
+the table of names. Six system functions, such as <code>compile</code>, <code>read</code> and
+<code>prin1</code>, then take 0.90 to 0.96 of the time under Node and 0.81 to 1.00 in
+Chromium. <code>fib</code> and the start take as long as before, and the module is 0.33
+MB smaller. The core file wouldn't change, as the runtime makes the calls
+direct when it builds the module. But then the module no longer has the bytes
+that <code>disassemble</code> prints: what is a call through the table there is a direct
+call. It isn't planned, mainly because of redefinition.
+</p>
+
+<p>
+A direct call doesn't see a redefinition. x86-64 once linked its core the same
+way and removed the links to a function when it was redefined. Wasm code can't
+be patched, so the runtime would build the whole module again with calls
+through the table, once, at the first of these:
+</p>
+
+<ul class="org-ul">
+<li>a function that the core calls directly gets another definition or is
+encapsulated by <code>trace</code>;</li>
+<li>a function of the core gets a breakpoint.</li>
+</ul>
+
+<p>
+The functions that are running then go on in the interpreter, as they do for a
+breakpoint. Only those that called C before that keep the old definitions
+until they return. Building the module again takes about 75 ms and needs 39 MB
+more for a moment. After that calls are as fast as they are now, until a core
+is saved and started again.
+</p>
+</div>
+</div>
+<div id="outline-container-linkage-space" class="outline-3">
+<h3 id="linkage-space">Names without fdefns</h3>
+<div class="outline-text-3" id="text-linkage-space">
+<p>
+With <code>:linkage-space</code> itself, as on x86-64 and ppc64, a symbol has its
+function without an fdefn. That would remove 225 KB of fdefns and 161 KB of
+constants in code, and add a list of callees to each code object, perhaps 60
+to 100 KB. It needs a layout of symbols with a word for the index on 32-bit
+platforms, and changes in about eight shared files. This isn't decided.
+</p>
+</div>
+</div>
+<div id="outline-container-pc-fixups" class="outline-3">
+<h3 id="pc-fixups">Locations of the PCs in <code>fixups</code></h3>
+<div class="outline-text-3" id="text-pc-fixups">
+<p>
+The runtime decodes all code at the start to find the constants for PCs (see
+<a href="#linking">Linking</a>). The <code>fixups</code> slot of the code object could have their locations
+instead, as other backends keep those of <code>:card-table-index-mask</code>, which can
+also change from one start to the next. That would save most of the 18 ms that
+this takes and make the download about 100 KB (1%) larger.
+</p>
+</div>
+</div>
+<div id="outline-container-deep-recursion" class="outline-3">
+<h3 id="deep-recursion">Deep recursion</h3>
+<div class="outline-text-3" id="text-deep-recursion">
+<p>
+A worker in Chromium has about 500 KB for the engine's call stack, which is
+full after about 2,000 calls, long before the control stack is. With JSPI
+(JavaScript Promise Integration, which lets wasm code wait for a promise), a
+function can continue on another stack of the engine. The control stack stays
+in one piece, so nothing changes for GC, the debugger and <code>unwind</code>.
+</p>
+
+<ul class="org-ul">
+<li><b>Growing.</b> The stack check already calls the runtime when the limit is
+reached, and then <code>REENTER</code> calls the function again. If the control stack
+still has room, <code>REENTER</code> calls an imported JavaScript function instead, a
+<code>WebAssembly.Suspending</code>. That calls the function through a
+<code>WebAssembly.promising</code> export and leaves its values in memory cells.
+Compiled code doesn't change, and local functions get onto a new stack in the
+same way, since they call <code>REENTER</code> too.</li>
+<li><b>The limit.</b> Every new stack has the same size, so the worker measures it
+once, by recursion on a new stack. The probe that finds the limit now would
+measure the wrong stack, because JavaScript that is called on a new stack
+runs on the worker's own. If <code>wasm_eval</code> is called through a <code>promising</code>
+export too, the first stack is also a new one, which is twice as large as
+the worker's.</li>
+<li><b>Non-local exits.</b> A count of 0 and an exception from a C function both get
+from one stack to the one before.</li>
+<li><b>JavaScript frames.</b> A stack with a JavaScript function on it can't be
+suspended. The interpreter calls compiled functions through JavaScript, so
+the runtime has to count such calls, and signals <code>storage-condition</code> in them
+as it does now.</li>
+<li><b>Without JSPI</b> everything stays as it is. Chromium 156 has it; Node 24 needs
+<code>--experimental-wasm-jspi</code>. Firefox and Safari were not tried.</li>
+</ul>
+
+<p>
+Measured with a function written by hand, which keeps no reserve for errors:
+</p>
+
+<table>
+
+
+<colgroup>
+<col  class="org-left">
+
+<col  class="org-left">
+</colgroup>
+<thead>
+<tr>
+<th scope="col" class="org-left">What</th>
+<th scope="col" class="org-left">Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="org-left">Calls on the worker's own stack in Chromium, and on a new one</td>
+<td class="org-left">2,880 and 5,536</td>
+</tr>
+
+<tr>
+<td class="org-left">100,000 calls on 33 stacks, in Chromium</td>
+<td class="org-left">0.2 ms</td>
+</tr>
+
+<tr>
+<td class="org-left">One more stack</td>
+<td class="org-left">0.6 µs if the last one can be used again, 4 to 8 µs if not</td>
+</tr>
+
+<tr>
+<td class="org-left">Code that doesn't call JavaScript</td>
+<td class="org-left">as fast as on the first stack</td>
+</tr>
+
+<tr>
+<td class="org-left">A call of a JavaScript function</td>
+<td class="org-left">14 ns, 3.5 ns on the first stack</td>
+</tr>
+</tbody>
+</table>
+
+<p>
+A control stack of 2 MB needs about 20 stacks, each of up to 984 KB.
+</p>
+
+<p>
+To test: recursion to the end of the control stack; <code>throw</code> and
+<code>unwind-protect</code> over several stacks; GC while there are several; an error in
+Lisp code that C called; and stepping in a deep recursion.
+</p>
+</div>
+</div>
+<div id="outline-container-interrupting" class="outline-3">
+<h3 id="interrupting">Interrupting a form in the page</h3>
+<div class="outline-text-3" id="text-interrupting">
+<p>
+A form that doesn't return can only be stopped by restarting Lisp, which loses
+its state. On other platforms a SIGINT enters the debugger. Here Lisp runs in
+a worker that gets no messages while it is busy.
+</p>
+
+<p>
+But compiled code already polls. Each function that checks the stack loads the
+stack limit when it is entered, and loops that allocate or only wait load
+another word, <code>poll-cell</code>. When the runtime wants to collect garbage, it sets
+the limit to 0 and <code>poll-cell</code> to 2. If the page can write these words, it can
+interrupt Lisp in the same way, and compiled code doesn't change.
+</p>
+
+<ol class="org-ol">
+<li><b>Shared memory.</b> The page can only write Lisp's memory if that is shared.
+Emscripten has a setting for this without threads, and the image's modules
+have to declare the memory as shared. Loads and stores are as fast as
+before: the same loops take 38 to 46 ms with shared memory and 39 to 41 ms
+without.</li>
+<li><b>Isolation.</b> Browsers share memory only between the parts of a page that
+has two headers, <code>Cross-Origin-Opener-Policy</code> and
+<code>Cross-Origin-Embedder-Policy</code>. GitHub Pages can't send them, but the
+service worker can add them. On the first visit the page has to reload
+itself once the service worker runs, before it starts Lisp. Without them,
+Lisp runs as now and can't be interrupted.</li>
+<li><b>Interrupting.</b> The page sets a flag, then <code>poll-cell</code> to 2 and the limit
+to 0. <code>poll</code> finds the flag and raises SIGINT. The rest exists: <code>poll</code>
+calls the Lisp handlers of signals that the process sends to itself, so
+<code>sigint-handler</code> signals <code>interactive-interrupt</code> and enters the debugger,
+where <code>continue</code> goes on. Inside <code>without-interrupts</code> the signal waits. The
+runtime may overwrite these words at the same moment, so the page repeats
+the request until the flag is cleared.</li>
+</ol>
+
+<p>
+This was tried with a hand-written module, a server that sends no such
+headers, and the page's service worker with the headers added. After one
+reload, a store by the page stopped a busy function in the worker within 13 ms
+in Chrome and 39 ms in Firefox, and input through the service worker still
+worked. Safari hasn't been tried.
+</p>
+
+<p>
+A loop that makes no progress, such as <code>(loop)</code>, polls. So does any other loop
+that neither calls a function nor allocates, if <code>debug</code> is above <code>speed</code> and
+<code>space</code>. The rest can still only be stopped by a restart, since a poll in
+every loop would make all of them slower.
+</p>
+
+<p>
+With shared memory a second worker could also wait for the alarm of a timer,
+and compiled code would have to look at the clock less often (see
+<a href="#timers">Timers</a>).
+</p>
+
+<p>
+The alternative without shared memory is that the runtime asks the page now
+and then, through the service worker, as it does for input. It could do so
+only when it gets control, so a function that calls itself without allocating,
+such as a slow <code>fib</code>, would never ask.
+</p>
+</div>
+</div>
+<div id="outline-container-applications" class="outline-3">
+<h3 id="applications">Applications on pages of their own</h3>
+<div class="outline-text-3" id="text-applications">
+<p>
+<code>save-lisp-and-die</code> with <code>:toplevel</code> works, and the page can start the core
+that it writes, but only in the build that saved it. To put an application on
+another site one would have to take the files of this page apart. Instead:
+</p>
+
+<ol class="org-ol">
+<li>A script gets a core and a directory, and writes the runtime, the
+compressed core and a small page that starts it. The core can be saved under
+Node, where <code>asdf</code> and files work as usual.</li>
+<li><code>worker.js</code> gets the name of the core, where to print, and whether there is a
+terminal, instead of having the page's own settings built in.</li>
+<li>A smaller core. Of the 12.3 MB of code, 4.8 MB are the compiler, and 1.6 MB
+the external formats for eight-bit encodings. Without both and their debug
+info, the core would be 8 MB smaller, and the download 2.5 MB. An application
+that doesn't call <code>compile</code> or <code>eval</code> could do without the compiler, if CLOS
+has built the functions it needs before the core is saved.</li>
+</ol>
+</div>
+</div>
+<div id="outline-container-eight-bit-encodings" class="outline-3">
+<h3 id="eight-bit-encodings">One set of routines for the eight-bit encodings</h3>
+<div class="outline-text-3" id="text-eight-bit-encodings">
+<p>
+SBCL has about 44 external formats with one byte per character, such as
+<code>:cp437</code>. For each of them and each kind of newline a macro defines all the
+routines that read, write and convert. They only differ in the table from
+bytes to characters. That is 1.55 MB of code in this port, an eighth of all
+code, and 170 KB of the download. One set of routines that gets the table from
+the external format would do, with <code>:latin-1</code> and <code>:utf-8</code> as they are. This
+would help every platform.
+</p>
+</div>
+</div>
+<div id="outline-container-zstd" class="outline-3">
+<h3 id="zstd">A core compressed with zstd</h3>
+<div class="outline-text-3" id="text-zstd">
+<p>
+With gzip the core is 8.6 MB, which is most of the download. With <code>zstd -19</code>
+it is 6.5 MB. SBCL can already load such a core if it is built with
+<code>:sb-core-compression</code>, so only the decoder has to be linked into the runtime.
+Its source isn't in Emscripten. Expanding the core takes 47 ms, about as long
+as with gzip.
+</p>
+
+<p>
+With <code>xz</code> it would be 5.8 MB, but expanding it takes about 0.3 s. SBCL has no
+support for that or for brotli. The browser can't expand any of these for the
+page: <code>DecompressionStream</code> in Chromium 156 has only gzip.
+</p>
+</div>
+</div>
+<div id="outline-container-not-planned" class="outline-3">
+<h3 id="not-planned">Not planned</h3>
+<div class="outline-text-3" id="text-not-planned">
+<ul class="org-ul">
+<li><b>Float traps.</b> RISC-V has none either. A test after each float operation
+would make all of them slower.</li>
+<li><b><code>sb-sprof</code>.</b> Node has no <code>SIGPROF</code>. The profilers of Node and the browsers
+can show Lisp functions by name (see <a href="#building">Building and running it</a>).</li>
+</ul>
+</div>
+</div>
+</div>
+<div id="outline-container-roadmap" class="outline-2">
+<h2 id="roadmap">Roadmap and open problems</h2>
+<div class="outline-text-2" id="text-roadmap">
+<p>
+Nothing found so far needs a change to IR1 or to the object representation.
+</p>
+
+<ol class="org-ol">
+<li><b>Debugger.</b> Frames older than the last call of Lisp by C stay compiled
+until something exits to them, so breakpoints and stepping don't reach
+them.</li>
+<li><b>Deep recursion.</b> See <a href="#deep-recursion">Deep recursion</a>.</li>
+<li><b>Collector.</b> Little is left. A region is one page of 4 KB, so the runtime
+is called for every 512 conses, but pages of 32 KB would save only 2.3% in
+a program that does nothing but allocate.</li>
+<li><b>Linking ahead of time.</b> Build the core's module when the core is saved and
+ship it beside a core without the function bodies. This removes the second
+copy of the bodies in memory, but it hardly shortens the start: in Chromium
+the module compiles in 20 to 85 ms, and in 20 ms while it streams, where
+the download takes seconds. What reads the bodies, such as the interpreter
+and <code>disassemble</code>, would have to read them in the module.</li>
+<li><b>Foreign code.</b> <code>dlsym</code> finds only what is in the runtime's symbol table. A
+shared library compiled to WebAssembly could be instantiated against the same
+memory.</li>
+<li><b>Browser integration.</b> Applications on pages of their own (see
+<a href="#applications">Applications on pages of their own</a>), interrupting a form (see <a href="#interrupting">Interrupting a form in the page</a>), <code>load</code> from
+a URL, files that persist.</li>
+<li><b>Speed.</b> What is slower than native SBCL under <a href="#measurements">Measurements</a> is mostly
+the compiler, bignums with many digits, generic calls and printing. Printing
+a double takes three times as long as natively because it uses bignums; an
+algorithm without them would help every platform.</li>
+<li><b>Upstreaming.</b> <code>make.sh</code> support for a target whose runtime another
+compiler builds and whose warm build runs under Node, the test suite under
+Node, and review of the conditionals in shared code.</li>
+</ol>
+
+<p>
+Open problems:
+</p>
+
+<ul class="org-ul">
+<li>Threads would need an instance of every module in every worker over shared
+memory. The port has one thread and no plan for more.</li>
+<li>Code objects are 12.3 MB of the core's 26.9 MB. See <a href="#applications">Applications on pages of their own</a> and
+<a href="#eight-bit-encodings">One set of routines for the eight-bit encodings</a>.</li>
+</ul>
+</div>
+</div>
+</div>
+</body>
+</html>

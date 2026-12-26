@@ -1,0 +1,57 @@
+/* The colours and fonts are those of index.html. */
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#ffffff, #16181c);
+  --fg: light-dark(#1d1f23, #e3e3e0);
+  --muted: light-dark(#666c75, #979da6);
+  --rule: light-dark(#dbdde2, #2e3239);
+  --shade: light-dark(#f4f5f6, #1d2025);
+  --accent: light-dark(#702222, #d9a3a3);
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --serif: Times, "Times New Roman", serif;
+}
+* { box-sizing: border-box; }
+html { scroll-padding-top: 1rem; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.6 var(--sans); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#content { max-width: 48rem; margin: 0 auto; padding: 1.5rem 1.25rem 4rem; }
+
+h1, h2, h3 { font-family: var(--serif); line-height: 1.25; text-wrap: balance; }
+h1 { font-size: 2.1rem; margin: 0 0 1.25rem; }
+h2 { font-size: 1.6rem; margin: 3rem 0 .75rem; padding-top: .75rem; border-top: 1px solid var(--rule); }
+h3 { font-size: 1.25rem; margin: 2.25rem 0 .5rem; }
+p, ul, ol, dl { margin: 0 0 1rem; }
+ul, ol { padding-left: 1.4rem; }
+li { margin-bottom: .35rem; }
+li p { margin-bottom: .5rem; }
+dt { font-weight: 600; }
+dd { margin: 0 0 .7rem 1.4rem; }
+code { font-family: var(--mono); font-size: .88em; overflow-wrap: anywhere; }
+pre { margin: 0 0 1.25rem; padding: .75rem 1rem; overflow-x: auto; background: var(--shade);
+      border: 1px solid var(--rule); border-radius: 4px; font: .8rem/1.5 var(--mono); }
+
+/* A table that is too wide scrolls by itself. */
+table { display: block; max-width: 100%; overflow-x: auto; margin: 0 0 1.25rem;
+        border-collapse: collapse; font-size: .9rem; line-height: 1.45; }
+th, td { padding: .35rem .9rem .35rem 0; text-align: left; vertical-align: top;
+         border-bottom: 1px solid var(--rule); }
+th { color: var(--muted); font-weight: 600; }
+.org-right { text-align: right; font-variant-numeric: tabular-nums; }
+
+#table-of-contents { font-size: .9rem; line-height: 1.4; }
+#table-of-contents h2 { font: 600 .9rem var(--sans); color: var(--muted); margin: 0 0 .5rem;
+                        padding: 0; border: 0; }
+#table-of-contents ul { list-style: none; padding: 0; margin: 0; }
+#table-of-contents ul ul { padding-left: .9rem; }
+#table-of-contents li { margin: .3rem 0; }
+
+/* Beside the text if there is room, else before it. */
+@media (min-width: 72rem) {
+  #content { margin-left: max(19rem, calc(50vw - 21rem)); margin-right: 0; }
+  #table-of-contents { position: fixed; top: 0; bottom: 0; left: max(0rem, calc(50vw - 40rem));
+                       width: 18rem; padding: 1.5rem 1rem 2rem 1.25rem; overflow-y: auto;
+                       border-right: 1px solid var(--rule); }
+}

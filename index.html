@@ -1,0 +1,1236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Steel Bank Common Lisp in WebAssembly</title>
+<style>
+  /* Headings and the accent colour follow sbcl.org. */
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#ffffff, #16181c);
+    --fg: light-dark(#1d1f23, #e3e3e0);
+    --muted: light-dark(#666c75, #979da6);
+    --rule: light-dark(#dbdde2, #2e3239);
+    --shade: light-dark(#f4f5f6, #1d2025);
+    --accent: light-dark(#702222, #d9a3a3);
+    --bar: light-dark(#f8f8f8, #1b1d21);
+    --tabs: light-dark(#fafafd, #191a21);
+    --error: light-dark(#a8201a, #ff9187);
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --serif: Times, "Times New Roman", serif;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; height: 100dvh; display: flex; flex-direction: column;
+         background: var(--bg); color: var(--fg);
+         font: 15px/1.5 var(--sans); }
+  button { font: inherit; font-size: .8125rem; line-height: 1.4; padding: .2rem .7rem; cursor: pointer;
+           color: var(--fg); background: var(--bg); border: 1px solid var(--rule); border-radius: 4px; }
+  button:hover { border-color: var(--muted); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  code { font-family: var(--mono); font-size: .9em; }
+
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.25rem;
+           padding: .55rem 1rem; border-bottom: 1px solid var(--rule); background: var(--bar); }
+  h1 { font: 700 1.15rem/1.4 var(--serif); margin: 0; }
+  h1 span { font: 400 .95rem var(--sans); color: var(--muted); }
+  #status { flex: 1; min-width: 10rem; font-size: .8125rem; color: var(--muted);
+            font-variant-numeric: tabular-nums; }
+  #build { font: .75rem var(--mono); color: var(--muted); }
+  header nav { flex-wrap: wrap; display: flex; align-items: center; gap: .9rem; font-size: .8125rem; }
+  header button { white-space: nowrap; }
+  #tour-toggle[aria-expanded="true"] { background: var(--shade); border-color: var(--muted); }
+  #progress { height: 2px; margin-bottom: -2px; }
+  #progress div { height: 100%; width: 0; background: var(--accent); }
+
+  main { flex: 1; min-height: 0; display: flex; position: relative; }
+
+  #repl { flex: 1; min-width: 0; overflow-y: auto; padding: .75rem 1rem 2rem;
+          font: .84rem/1.55 var(--mono); cursor: text; }
+  #out { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .in { font-weight: 600; }
+  .note { color: var(--muted); }
+  .err { color: var(--error); }
+  #form { display: flex; gap: 1ch; align-items: flex-start; }
+  #form span { font-weight: 600; }
+  #in { flex: 1; min-width: 0; padding: 0; border: 0; outline: 0; resize: none; overflow-y: auto;
+        max-height: 14em; font: inherit; color: inherit; background: transparent; }
+
+  #tour { width: min(36rem, 46%); display: flex; flex-direction: column; min-height: 0;
+          border-left: 1px solid var(--rule); background: var(--bg); }
+  #contents { display: flex; flex-wrap: wrap; column-gap: 1.1rem; padding: 0 1.25rem;
+              border-bottom: 1px solid var(--rule); background: var(--tabs); }
+  #contents button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none;
+                     padding: .45rem 0 .35rem; color: var(--muted); }
+  #contents button:hover { color: var(--fg); }
+  #contents button[aria-current="true"] { color: var(--fg); border-bottom-color: var(--accent); }
+  #lessons { flex: 1; overflow-y: auto; padding: 1.1rem 1.25rem 2.5rem; font-size: .9rem; line-height: 1.6; }
+  .heading { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
+  h2 { font: 700 1.3rem/1.3 var(--serif); margin: 0; }
+  #lessons p { max-width: 34rem; margin: .8rem 0 .6rem; }
+
+  .cell { margin: .6rem 0 1rem; border: 1px solid var(--rule); border-radius: 4px; overflow: hidden; }
+  .cell textarea { display: block; width: 100%; border: 0; resize: none; padding: .55rem .75rem;
+                   font: .8rem/1.55 var(--mono); color: var(--fg); background: var(--shade);
+                   white-space: pre; overflow-x: auto; overflow-y: hidden; }
+  .cell textarea:focus-visible { outline-offset: -2px; }
+  button:disabled { cursor: default; opacity: .5; }
+  button:disabled:hover { border-color: var(--rule); }
+  .bar { display: flex; align-items: center; gap: .75rem; padding: .3rem .45rem;
+         border-top: 1px solid var(--rule); }
+  .state { font-size: .75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .result { margin: 0; max-height: 22rem; overflow: auto; padding: .5rem .75rem;
+            border-top: 1px solid var(--rule); font: .8rem/1.5 var(--mono); }
+  .listing { margin: .6rem 0 1rem; padding: .55rem .75rem; overflow-x: auto; background: var(--shade);
+             border: 1px solid var(--rule); border-radius: 4px; font: .8rem/1.55 var(--mono); }
+  .pager { display: flex; justify-content: space-between; margin-top: 2rem; padding-top: .8rem;
+           border-top: 1px solid var(--rule); }
+
+  @media (max-width: 54rem) {
+    #tour { position: absolute; inset: 0; width: auto; border-left: 0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Steel Bank Common Lisp <span>in WebAssembly</span></h1>
+  <span id="status" role="status">Loading the runtime</span>
+  <nav>
+    <button type="button" id="tour-toggle" aria-expanded="false" aria-controls="tour">Tour</button>
+    <button type="button" id="restart" title="Discard this Lisp and start a new one. This also stops a form that doesn't return.">Restart Lisp</button>
+    <button type="button" id="open" title="Start Lisp from an image downloaded from this page." disabled>Open image…</button>
+    <input type="file" id="file" accept=".core,.gz" hidden>
+    <a href="design.html" target="_blank" title="How this port of SBCL works.">Design</a>
+    <a href="https://www.sbcl.org/manual/" target="_blank" rel="noopener">Manual</a>
+    <a href="https://www.sbcl.org/" target="_blank" rel="noopener">sbcl.org</a>
+    <span id="build" title="A hash of this page's SBCL. An image can only be opened in the build that saved it."></span>
+  </nav>
+</header>
+<div id="progress" hidden><div></div></div>
+
+<main>
+  <div id="repl">
+    <pre id="out" aria-live="polite"></pre>
+    <form id="form" autocomplete="off">
+      <span id="prompt" aria-hidden="true">*</span>
+      <textarea id="in" rows="1" spellcheck="false" autocapitalize="off" autocorrect="off"
+                aria-label="Lisp forms to evaluate. Enter evaluates, Shift and Enter adds a line."></textarea>
+    </form>
+  </div>
+
+  <aside id="tour" aria-label="Tour" hidden>
+    <nav id="contents" aria-label="Lessons"></nav>
+    <div id="lessons">
+
+      <section id="basics" data-title="Basics">
+        <p>This is all of SBCL, including the compiler, running in your browser. Nothing
+        you type is sent anywhere.</p>
+        <p>You can edit a cell before you run it. The cells and the prompt use the same
+        Lisp, so a function defined here can be called there.</p>
+        <script type="text/x-lisp">
+(expt 2 200)
+(/ 84 36)
+(sqrt -4)
+(format nil "~r" 1234567)
+        </script>
+        <p>At the prompt, Enter evaluates the input if its parentheses are balanced,
+        Shift+Enter starts a new line, and the arrow keys recall earlier input.</p>
+      </section>
+
+      <section id="compiler" data-title="Compiler">
+        <p>Every function you define is compiled to WebAssembly. <code>describe</code>
+        shows the type that the compiler derived for it.</p>
+        <script type="text/x-lisp">
+(defun square (x)
+  (declare (type (integer 0 100) x))
+  (* x x))
+(describe 'square)
+        </script>
+        <p>The result type <code>(MOD 10001)</code> is an integer from 0 to 10000. The
+        compiler also finds type errors before the code runs.</p>
+        <script type="text/x-lisp">
+(defun broken (n)
+  (declare (type fixnum n))
+  (length n))
+        </script>
+      </section>
+
+      <section id="disassembly" data-title="Disassembly">
+        <p><code>disassemble</code> shows the code of a function. Lisp's registers, such as
+        <code>NARGS</code> and <code>A0</code>, are locals of a WebAssembly function.</p>
+        <script type="text/x-lisp">
+(defun add1 (x)
+  (1+ x))
+(disassemble 'add1)
+        </script>
+        <p>If you declare the type of <code>x</code> and turn safety off, there are no checks
+        and no generic addition.</p>
+        <script type="text/x-lisp">
+(defun add1-small (x)
+  (declare (type (integer 0 100) x)
+           (optimize speed (safety 0)))
+  (1+ x))
+(disassemble 'add1-small)
+        </script>
+      </section>
+
+      <section id="objects" data-title="Objects">
+        <p>Methods belong to generic functions, not to classes.</p>
+        <script type="text/x-lisp">
+(defclass shape () ((name :initarg :name :reader name)))
+(defclass circle (shape) ((radius :initarg :radius :reader radius)))
+(defclass rect (shape) ((w :initarg :w :reader w)
+                        (h :initarg :h :reader h)))
+
+(defgeneric area (shape))
+(defmethod area ((c circle)) (* pi (radius c) (radius c)))
+(defmethod area ((r rect)) (* (w r) (h r)))
+
+(defparameter *coin* (make-instance 'circle :name "coin" :radius 1))
+(defparameter *door* (make-instance 'rect :name "door" :w 2 :h 3))
+(list (area *coin*) (area *door*))
+        </script>
+        <p>An <code>:around</code> method runs first, and calls the others with
+        <code>call-next-method</code>.</p>
+        <script type="text/x-lisp">
+(defmethod area :around ((s shape))
+  (format t "area of the ~a~%" (name s))
+  (call-next-method))
+(area *door*)
+        </script>
+        <p>The classes of all arguments determine which method is called.</p>
+        <script type="text/x-lisp">
+(defgeneric collide (a b))
+(defmethod collide ((a circle) (b rect)) "it rolls off")
+(defmethod collide ((a rect) (b circle)) "it gets dented")
+(list (collide *coin* *door*) (collide *door* *coin*))
+        </script>
+        <p>If you redefine a class, its existing instances are updated. The coin gets a
+        colour.</p>
+        <script type="text/x-lisp">
+(defclass circle (shape)
+  ((radius :initarg :radius :reader radius)
+   (colour :initform :silver :accessor colour)))
+(describe *coin*)
+        </script>
+      </section>
+
+      <section id="conditions" data-title="Conditions">
+        <p>Signalling an error doesn't unwind the stack. A handler runs first, and can
+        invoke a restart of the code that signalled the error, which then continues.</p>
+        <script type="text/x-lisp">
+(define-condition low-fuel (error)
+  ((left :initarg :left :reader left))
+  (:report (lambda (c stream)
+             (format stream "only ~a litres left" (left c)))))
+
+(defun drive (fuel)
+  (loop while (< fuel 10)
+        do (setf fuel
+                 (restart-case (error 'low-fuel :left fuel)
+                   (refuel (litres)
+                     :report "Put some fuel in."
+                     :interactive (lambda ()
+                                    (format *query-io* "How many litres? ")
+                                    (finish-output *query-io*)
+                                    (list (read *query-io*)))
+                     (+ fuel litres)))))
+  (format nil "drove off with ~a litres" fuel))
+        </script>
+        <script type="text/x-lisp">
+(handler-bind ((low-fuel (lambda (c)
+                           (format t "handling: ~a~%" c)
+                           (invoke-restart 'refuel 4))))
+  (drive 2))
+        </script>
+        <p>Without a handler, the error enters the debugger, which reads commands at the
+        prompt below its message. Enter the number of a restart, or try
+        <code>backtrace</code>, <code>list-locals</code>, <code>down</code> and
+        <code>help</code> first. <code>toplevel</code> leaves the debugger. Some browsers,
+        or their private windows, don't let Lisp wait for input. There, the error is only
+        printed.</p>
+        <script type="text/x-lisp">
+(drive 3)
+        </script>
+        <p>Infinite recursion signals a condition that can be handled too. The warning
+        about the guard page is normal.</p>
+        <script type="text/x-lisp">
+(defvar *depth*)
+
+(defun down ()
+  (incf *depth*)
+  (1+ (down)))
+
+(let ((*depth* 0))
+  (handler-case (down)
+    (storage-condition ()
+      (format nil "gave up ~:d calls down" *depth*))))
+        </script>
+      </section>
+
+      <section id="macros" data-title="Macros">
+        <p>A macro is a Lisp function that takes code and returns code.</p>
+        <script type="text/x-lisp">
+(defmacro timed (label &body body)
+  (let ((start (gensym "START")))
+    `(let ((,start (get-internal-real-time)))
+       (prog1 (progn ,@body)
+         (format t "~a took ~,3f seconds~%"
+                 ,label (/ (- (get-internal-real-time) ,start)
+                           internal-time-units-per-second))))))
+        </script>
+        <script type="text/x-lisp">
+(macroexpand-1 '(timed "the sum" (compute)))
+(timed "the sum" (loop for i below 1000000 sum i))
+        </script>
+      </section>
+
+      <section id="memory" data-title="Memory">
+        <p>The heap has 256 MB, and SBCL's own garbage collector manages it.
+        <code>room</code> shows what is in it.</p>
+        <script type="text/x-lisp">
+(room)
+        </script>
+        <p>Allocate four megabytes, drop the reference to them, and collect.</p>
+        <script type="text/x-lisp">
+(defparameter *big* (make-array 1000000))
+(sb-kernel:dynamic-usage)
+(setf *big* nil)
+(gc :full t)
+(sb-kernel:dynamic-usage)
+        </script>
+        <p>A weak pointer doesn't keep its object alive. After the collection,
+        <code>weak-pointer-value</code> returns <code>NIL</code>, and a second
+        <code>NIL</code> to say that the object is gone.</p>
+        <script type="text/x-lisp">
+(defparameter *weak* (sb-ext:make-weak-pointer (make-list 3)))
+(gc :full t)
+(sb-ext:weak-pointer-value *weak*)
+        </script>
+        <p>A finalizer is called after its object has been collected.</p>
+        <script type="text/x-lisp">
+(progn
+  (sb-ext:finalize (make-list 3)
+                   (lambda () (write-line "the list is gone")))
+  t)
+(gc :full t)
+        </script>
+      </section>
+
+      <section id="tools" data-title="Tools">
+        <p>Timing, tracing and backtraces.</p>
+        <script type="text/x-lisp">
+(defun fib (n)
+  (if (< n 2)
+      n
+      (+ (fib (- n 1)) (fib (- n 2)))))
+(time (fib 30))
+        </script>
+        <script type="text/x-lisp">
+(trace fib)
+(fib 3)
+(untrace fib)
+        </script>
+        <script type="text/x-lisp">
+(defun inner () (sb-debug:print-backtrace :count 4) t)
+(defun outer () (inner) t)
+(outer)
+        </script>
+      </section>
+
+      <section id="files" data-title="Files">
+        <p>Files are kept in memory until you reload the page. <code>compile-file</code>
+        and <code>load</code> work as usual.</p>
+        <script type="text/x-lisp">
+(with-open-file (out "/tmp/hello.lisp" :direction :output
+                                       :if-exists :supersede)
+  (write-line "(defun hello () (format t \"hello from a fasl~%\"))" out)
+  t)
+(load (compile-file "/tmp/hello.lisp"))
+(hello)
+        </script>
+      </section>
+
+      <section id="contribs" data-title="Contribs">
+        <p>SBCL comes with additional modules, called contribs, which you load with
+        <code>require</code>.</p>
+        <script type="text/x-lisp">
+(require :sb-md5)
+(format nil "~(~{~2,'0x~}~)"
+        (coerce (sb-md5:md5sum-string "Steel Bank") 'list))
+        </script>
+        <p><code>sb-introspect</code> gives information about definitions, such as the
+        derived type of a function and its callers.</p>
+        <script type="text/x-lisp">
+(require :sb-introspect)
+
+(defun square-area (side)
+  (declare (type (integer 0 100) side))
+  (* side side))
+
+(defun total-area (a b)
+  (+ (square-area a) (square-area b)))
+
+(sb-introspect:function-type #'square-area)
+(remove-duplicates
+ (mapcar #'car (sb-introspect:who-calls 'square-area)))
+        </script>
+        <p>Only the type of the argument was declared. The compiler derived that the
+        result is less than 10001. Another contrib is <code>sb-rotate-byte</code>.</p>
+      </section>
+      <section id="asdf" data-title="ASDF">
+        <p>ASDF, another contrib, compiles and loads programs that have several files,
+        which are listed in a system definition. First write such a definition and a
+        source file.</p>
+        <script type="text/x-lisp">
+(defun write-file (name &rest lines)
+  (with-open-file (out (ensure-directories-exist name)
+                       :direction :output :if-exists :supersede)
+    (format out "~{~a~%~}" lines)))
+
+(write-file "/tmp/greet/greet.asd"
+  "(defsystem \"greet\""
+  "  :components ((:file \"main\")))")
+
+(write-file "/tmp/greet/main.lisp"
+  "(defpackage :greet (:use :cl) (:export #:main))"
+  "(in-package :greet)"
+  "(defun main (&optional (name \"world\"))"
+  "  (format t \"Hello, ~a.~%\" name))")
+        </script>
+        <p>Tell ASDF in which directory to look, and load the system. This compiles the
+        files that need it.</p>
+        <script type="text/x-lisp">
+(require :asdf)
+(push #p"/tmp/greet/" asdf:*central-registry*)
+(asdf:load-system "greet")
+(greet:main)
+        </script>
+      </section>
+      <section id="javascript" data-title="JavaScript">
+        <p>The contrib <code>sb-js</code> calls JavaScript. It converts numbers, strings and
+        functions.</p>
+        <script type="text/x-lisp">
+(require :sb-js)
+(use-package :sb-js)
+(js-funcall "Math.hypot" 3 4)
+(js-call (js-new "Date") "toLocaleString")
+        </script>
+        <p>Lisp runs in a worker, but <code>document</code> is the one of this page. Here Lisp
+        adds a button, and handles its clicks.</p>
+        <script type="text/x-lisp">
+(defparameter *button* (js-funcall "document.createElement" "button"))
+(defparameter *clicks* 0)
+
+(setf (js-property *button* "textContent") "Count")
+(js-call *button* "addEventListener" "click"
+         (lambda ()
+           (setf (js-property *button* "textContent")
+                 (format nil "~@r" (incf *clicks*)))))
+(js-call (js-funcall "document.querySelector" "#counter")
+         "replaceChildren" *button*)
+        </script>
+        <p id="counter"></p>
+        <p>The next cell draws 256 squares on a canvas, twenty times per second. The result
+        type of <code>fill-rect</code> is <code>null</code>, so Lisp doesn't wait for the page
+        after each of them.</p>
+        <script type="text/x-lisp">
+(define-js-method clear-rect null (context js-object)
+  (x real) (y real) (width real) (height real))
+(define-js-method fill-rect null (context js-object)
+  (x real) (y real) (width real) (height real))
+
+(defparameter *canvas* (js-funcall "document.querySelector" "#squares"))
+(defparameter *context* (js-call *canvas* "getContext" "2d"))
+(defparameter *x* 8)
+(defparameter *y* 8)
+(defvar *timer* (make-timer (lambda () (funcall 'draw))))
+
+(defun size (x y time)
+  (sin (- (sqrt (+ (expt (- x *x*) 2) (expt (- y *y*) 2)))
+          (* 4 time))))
+
+(defun draw ()
+  (clear-rect *context* 0 0 256 256)
+  (let ((time (/ (get-internal-real-time)
+                 (float internal-time-units-per-second))))
+    (dotimes (x 16)
+      (dotimes (y 16)
+        (let ((side (* 7 (1+ (size x y time)))))
+          (fill-rect *context*
+                     (- (* 16 (+ x 1/2)) (/ side 2))
+                     (- (* 16 (+ y 1/2)) (/ side 2))
+                     side side)))))
+  (schedule-timer *timer* 0.05))
+
+(setf (js-property *canvas* "hidden") nil
+      (js-property *context* "fillStyle") "crimson")
+(draw)
+        </script>
+        <canvas id="squares" width="256" height="256" hidden></canvas>
+        <p>Lisp is idle between two pictures, so you can evaluate other forms while the
+        squares move. Let the circles follow the pointer.</p>
+        <script type="text/x-lisp">
+(js-call *canvas* "addEventListener" "pointermove"
+         (lambda (event)
+           (setf *x* (/ (js-property event "offsetX") 16)
+                 *y* (/ (js-property event "offsetY") 16))))
+        </script>
+        <p>If you redefine <code>size</code>, the next picture uses the new function. Try
+        some of your own. An error enters the debugger and stops the drawing, and so does
+        <code>(unschedule-timer *timer*)</code>. Start it again with <code>(draw)</code>.</p>
+        <script type="text/x-lisp">
+(defun size (x y time)
+  (* (sin (+ (/ (- x *x*) 2) time))
+     (cos (- (/ (- y *y*) 2) time))))
+        </script>
+      </section>
+      <section id="clim" data-title="McCLIM">
+        <p>McCLIM is an implementation of CLIM, the Common Lisp Interface Manager. Here it
+        shows its windows on this page. The first <code>require</code> downloads
+        3.8 MB and takes a few seconds.</p>
+        <script type="text/x-lisp">
+(require :mcclim)
+        </script>
+        <p>This program shows the subclasses of a class as a graph. Each box in it is a
+        presentation, which stands for the class itself. So a class can be clicked
+        wherever a command needs one, and a click on one is enough for the command
+        whose argument has the gesture <code>:select</code>.</p>
+        <script type="text/x-lisp">
+(in-package :clim-user)
+
+(define-application-frame class-browser ()
+  ((root :initarg :root :accessor root))
+  (:panes (graph :application :display-function 'show-classes)
+          (commands :interactor))
+  (:layouts (default (vertically (:width 760 :height 500)
+                       (4/5 graph)
+                       (1/5 commands)))))
+
+(defun show-classes (frame pane)
+  (format-graph-from-roots
+   (list (root frame))
+   (lambda (class stream)
+     (surrounding-output-with-border (stream :shape :rounded)
+       (present class 'class :stream stream)))
+   #'sb-mop:class-direct-subclasses
+   :stream pane :merge-duplicates t))
+
+(define-presentation-method present
+    (class (type class) stream view &key)
+  (format stream "~(~a~)" (class-name class)))
+
+(define-presentation-method accept ((type class) stream view &key)
+  (find-class (accept 'symbol :stream stream :prompt nil)))
+
+(define-class-browser-command (com-show-class :name t)
+    ((class 'class :gesture :select))
+  (setf (root *application-frame*) class))
+
+(define-class-browser-command (com-show-superclass :name t :menu t) ()
+  (let ((frame *application-frame*))
+    (setf (root frame)
+          (or (first (sb-mop:class-direct-superclasses (root frame)))
+              (root frame)))))
+
+(run-frame-top-level
+ (make-application-frame 'class-browser :root (find-class 'number)))
+
+(in-package :cl-user)
+        </script>
+        <p>Click a class. You can also type the commands: <kbd>show</kbd> and the
+        <kbd>Tab</kbd> key complete to the first one, and its argument can be typed or
+        clicked. Lisp runs the program until you close the window, and then goes on with the
+        next form.</p>
+        <p>These are some of McCLIM's own examples. When you close one, the next opens: a map
+        with towns to click, a drawing program and a puzzle on a cube.</p>
+        <script type="text/x-lisp">
+(clim-demo.town-example:run)
+(clim-demo.clim-fig:clim-fig)
+(clim:run-frame-top-level
+ (clim:make-application-frame 'clim-demo::logic-cube))
+        </script>
+        <p>McCLIM and the libraries that it needs are free software. Here are
+        <a href="https://common-lisp.net/project/mcclim/">its home page</a>, with the source,
+        and <a href="mcclim-licenses.txt">their licenses</a>.</p>
+      </section>
+      <section id="images" data-title="Images">
+        <p><code>save-lisp-and-die</code> writes the running Lisp to a file and exits. Here
+        the file is kept in memory until you reload the page.</p>
+        <script type="text/x-lisp">
+(defparameter *note* "set before the image was saved")
+(defun recall () *note*)
+(save-lisp-and-die "/tmp/saved.core")
+        </script>
+        <p>Start a new Lisp from the saved image. The function and the variable are
+        still defined.</p>
+        <p><button type="button" class="resume" disabled>Start Lisp from the saved image</button>
+        <button type="button" class="download" disabled>Download image</button></p>
+        <script type="text/x-lisp">
+(recall)
+        </script>
+        <p>You can open a downloaded image later with <b>Open image…</b> at the top, but
+        only in the build that saved it, which is also shown there. After this page has
+        been updated, older images can't be opened.</p>
+      </section>
+      <section id="shipping" data-title="Shipping">
+        <p>To deliver a program, save an image after loading it. Nobody needs the sources
+        to run the image. It calls the <code>:toplevel</code> function when it starts,
+        instead of the REPL. Run both cells of the ASDF lesson before this one.</p>
+        <script type="text/x-lisp">
+(save-lisp-and-die "/tmp/greet.core" :toplevel #'greet:main)
+        </script>
+        <p><button type="button" class="resume show" disabled>Start Lisp from the saved image</button>
+        <button type="button" class="download" disabled>Download image</button></p>
+        <p>The image prints the greeting and exits. Click <b>Restart Lisp</b> to get a
+        prompt again.</p>
+        <p>On your own computer, SBCL can also make a standalone executable. Put the two
+        files in a directory and add three lines to <code>greet.asd</code>:</p>
+        <pre class="listing">(defsystem "greet"
+  :components ((:file "main"))
+  :build-operation "program-op"
+  :build-pathname "greet"
+  :entry-point "greet:main")</pre>
+        <p>Then, in that directory:</p>
+        <pre class="listing">sbcl --non-interactive --eval '(require :asdf)' \
+     --eval '(asdf:load-asd (truename "greet.asd"))' \
+     --eval '(asdf:make "greet")'
+./greet</pre>
+        <p>The file <code>greet</code> contains both Lisp and your program, and runs
+        without SBCL. The images saved here run only in this page.</p>
+      </section>
+
+    </div>
+  </aside>
+</main>
+
+<script src="references.js"></script>
+<script src="page.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const repl = $('repl'), out = $('out'), input = $('in'), status = $('status'), form = $('form');
+const progress = $('progress'), tour = $('tour'), toggle = $('tour-toggle');
+
+let worker;
+let state;            // 'loading', 'ready', 'busy' or 'dead'
+let job = null;       // the current evaluation: { text, cell }
+let slow;             // timer for the status of a long evaluation
+let saved = null;     // the last image saved or opened: { name, bytes, build }
+let build = null;     // the hash of the runtime and the core
+let fresh = false;    // true if the current Lisp has just saved an image
+let queue = [];
+let boots = 0;        // the number of times Lisp was started
+let terminal = null;  // the channel for terminal input, see sw.js
+let asked = null;     // the line that Lisp is waiting for: { line, prompt }
+let session = false;  // true if the current evaluation has read a line
+let given = null;     // the last line sent to Lisp: { line, text }
+let typed = [];       // lines that Lisp has not read yet
+const past = [];
+let pastIndex = 0;
+let draft = '';       // the input that isn't in PAST yet
+
+function add(parent, text, className = 'note') {
+  const span = document.createElement('span');
+  span.className = className;
+  span.textContent = text;
+  // Keep the prompt last while a cell reads input.
+  if (form.parentNode === parent) form.before(span);
+  else parent.append(span);
+}
+
+// Lisp can print much faster than a browser lays out text, so show its output
+// every 50 ms, and keep only this many characters and changes of colour.
+const most = 200000, mostSpans = 3000;
+let unshown = [];
+let lineClass = null; // the class of the last line, if that is incomplete
+let timer = null;
+const place = () => job?.cell ? job.cell.result : out;
+
+function write(text, className) {
+  for (const line of text.slice(-most).split(/(?<=\n)/)) {
+    const itsClass = className ?? lineClass ?? (line.startsWith(';') ? 'note' : '');
+    const last = unshown.at(-1);
+    if (last?.className === itsClass) last.text += line;
+    else unshown.push({ text: line, className: itsClass });
+    lineClass = line.endsWith('\n') ? null : itsClass;
+  }
+  timer ??= setTimeout(showOutput, 50);
+}
+
+function showOutput() {
+  clearTimeout(timer);
+  timer = null;
+  if (!unshown.length) return;
+  const parent = place();
+  for (const { text, className } of unshown.slice(-mostSpans)) add(parent, text, className);
+  parent.hidden = false;
+  unshown = [];
+  while (parent.childNodes.length > mostSpans) parent.firstChild.remove();
+  for (let excess = parent.textContent.length - most; excess > 0;) {
+    const first = parent.firstChild, text = first.textContent;
+    if (text.length > excess) first.textContent = text.slice(excess);
+    else first.remove();
+    excess -= text.length;
+  }
+  repl.scrollTop = repl.scrollHeight;
+}
+
+// Add to the transcript.
+function append(text, className) {
+  showOutput();
+  add(out, text, className);
+  repl.scrollTop = repl.scrollHeight;
+}
+
+// Remove the last line of the output if it is incomplete, and return it.
+function takePrompt() {
+  const parent = place();
+  for (let prompt = ''; ;) {
+    const last = form.parentNode === parent ? form.previousSibling : parent.lastChild;
+    const text = last ? last.textContent : '\n';
+    const start = text.lastIndexOf('\n') + 1;
+    prompt = text.slice(start) + prompt;
+    if (start) {
+      if (last) last.textContent = text.slice(0, start);
+      return prompt;
+    }
+    last.remove();
+  }
+}
+
+// Lisp can only read input if there is a service worker, see sw.js.  Without
+// it, e.g. in some private windows, errors don't enter the debugger.
+const canRead = (async () => {
+  const { serviceWorker } = navigator;
+  if (!serviceWorker) return false;
+  try {
+    await serviceWorker.register('sw.js');
+    const { active } = await serviceWorker.ready;
+    if (!serviceWorker.controller) {
+      // on the first visit, and after a reload without the cache
+      const claimed = new Promise((resolve) => {
+        serviceWorker.addEventListener('controllerchange', () => resolve(true), { once: true });
+        setTimeout(resolve, 3000, false);
+      });
+      active.postMessage('claim');
+      return await claimed;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+// Move the prompt to the result of a cell, or back below the transcript.
+function placePrompt(parent, prompt) {
+  $('prompt').textContent = prompt;
+  if (form.parentNode !== parent) {
+    parent.append(form);
+    fit(input);
+  }
+}
+
+// Lisp is waiting for a line.
+function read(line) {
+  asked = { line, prompt: takePrompt() };
+  session = true;
+  if (typed.length) return giveLine(typed.shift());
+  if (job?.cell) {
+    job.cell.result.hidden = false;
+    job.cell.state.textContent = 'waiting for input';
+  }
+  placePrompt(job?.cell ? job.cell.result : repl, asked.prompt.trimEnd());
+  form.scrollIntoView({ block: 'nearest' });
+  input.focus({ preventScroll: true });
+  clearTimeout(slow);
+  status.textContent = 'Lisp is waiting for a line of input';
+}
+
+// An empty string is end of file.
+function giveLine(text) {
+  write(`${asked.prompt}${text || '^D\n'}`, 'in');
+  given = { line: asked.line, text };
+  asked = null;
+  $('prompt').textContent = '';
+  status.textContent = 'Running. Restart Lisp stops it.';
+  if (job?.cell) job.cell.state.textContent = 'running';
+  terminal.postMessage(given);
+}
+
+// what Lisp does to this page
+let objects;
+function serve() {
+  const itsWorker = worker;
+  objects = servePage({
+    post: (messages) => itsWorker.postMessage({ type: 'page', messages }),
+    answer(line, text) {
+      given = { line, text };
+      terminal.postMessage(given);
+    },
+    report: (error) => write(`; JavaScript has thrown ${error}\n`, 'err'),
+  });
+}
+
+function type(text) {
+  if (asked) giveLine(text);
+  else typed.push(text);
+}
+
+function connect() {
+  terminal?.close();
+  terminal = new BroadcastChannel(`terminal-${Math.random().toString(36).slice(2)}`);
+  // The request may be repeated, so answer with the same line.
+  terminal.onmessage = ({ data }) => {
+    if (given && data.wanted === given.line) terminal.postMessage(given);
+  };
+  return terminal.name;
+}
+
+// Evaluate the lines that Lisp hasn't read as input at the prompt.
+function endSession() {
+  placePrompt(repl, '*');
+  queue.unshift(...typed.map((text) => ({ text })));
+  session = false;
+  asked = given = null;
+  typed = [];
+}
+
+// A module that uses a tail call and an exception, as those of Lisp do.
+const supported = WebAssembly.validate(new Uint8Array([
+  0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+  1, 4, 1, 0x60, 0, 0,          // the type of a function without parameters or results
+  3, 2, 1, 0,                   // a function
+  13, 3, 1, 0, 0,               // a tag
+  10, 11, 1, 9, 0, 0x06, 0x40, 0x12, 0, 0x07, 0, 0x0b, 0x0b]));
+
+async function boot(image) {
+  if (!supported) {
+    state = 'dead';
+    status.textContent = 'This browser cannot run Lisp';
+    append('; Lisp needs a browser that has WebAssembly tail calls and exceptions.\n', 'err');
+    return;
+  }
+  const number = ++boots;
+  state = 'loading';
+  status.textContent = 'Loading the runtime';
+  const name = await canRead && connect();
+  if (number !== boots) return;
+  // Change the number when the messages change, so that this page doesn't
+  // get an old worker.js from the browser's cache.
+  worker = new Worker('worker.js?13');
+  worker.onmessage = receive;
+  serve();
+  worker.onerror = (event) => stopped(event.message || 'worker.js did not load');
+  worker.postMessage({ type: 'start', terminal: name,
+                       image: image && { bytes: image.bytes, build: image.build } });
+}
+
+function offerImage(image) {
+  saved = image;
+  for (const element of document.querySelectorAll('.resume, .download')) element.disabled = false;
+}
+
+function imageButtons() {
+  const buttons = [['resume', 'Start Lisp from the saved image'], ['download', 'Download image']]
+    .map(([className, label]) => {
+      const element = document.createElement('button');
+      element.type = 'button';
+      element.className = className;
+      element.textContent = label;
+      return element;
+    });
+  return [buttons[0], ' ', buttons[1], '\n'];
+}
+
+// A downloaded image is a core followed by this mark and the hash of the
+// build, compressed.
+const mark = 'SBCLWASM';
+
+async function download(image) {
+  const trailer = new TextEncoder().encode(mark + image.build);
+  const stream = new Blob([image.bytes, trailer]).stream()
+    .pipeThrough(new CompressionStream('gzip'));
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(await new Response(stream).blob());
+  link.download = `${image.name.replace(/(\.core)?(\.gz)?$/, '')}-${image.build}.core.gz`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+// Return the image in FILE, or throw an error that can be shown.
+async function readImage(file) {
+  const magic = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+  let stream = file.stream();
+  if (magic[0] === 0x1f && magic[1] === 0x8b) stream = stream.pipeThrough(new DecompressionStream('gzip'));
+  let bytes;
+  try {
+    bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch {
+    throw new Error(`${file.name} is damaged or incomplete.`);
+  }
+  const text = (from, to) => new TextDecoder().decode(bytes.subarray(from, to));
+  const end = bytes.length - mark.length - build.length;
+  if (end < 4 || text(0, 4) !== 'LCBS' || text(end, end + mark.length) !== mark) {
+    throw new Error(`${file.name} is not an image downloaded from this page.`);
+  }
+  const from = text(end + mark.length);
+  if (from !== build) {
+    throw new Error(`${file.name} was saved by build ${from}. This page is build ${build}, ` +
+                    'and an image can only be opened in the build that saved it.');
+  }
+  return { name: file.name, bytes: bytes.slice(0, end), build };
+}
+
+async function openImage(file) {
+  status.textContent = `Reading ${file.name}`;
+  try {
+    offerImage(await readImage(file));
+  } catch (error) {
+    append(`; ${error.message}\n`, 'err');
+    status.textContent = 'The image was not opened.';
+    return;
+  }
+  restart(saved);
+}
+
+function receive({ data }) {
+  if (data.type !== 'output') showOutput();
+  switch (data.type) {
+    case 'output':
+      for (const { text, className } of data.pieces) write(text, className);
+      break;
+    case 'read': read(data.line); break;
+    case 'page':
+    case 'handled':
+    case 'wait': objects[data.type](data); break;
+    case 'status': status.textContent = data.text; progress.hidden = true; break;
+    case 'progress': {
+      const megabytes = (bytes) => (bytes / 1e6).toFixed(1);
+      // The total is wrong if the server compressed the file.
+      const known = data.total >= data.loaded;
+      status.textContent = 'Downloading the core, ' + megabytes(data.loaded) +
+        (known ? ' of ' + megabytes(data.total) : '') + ' MB';
+      progress.hidden = !known;
+      if (known) progress.firstElementChild.style.width = 100 * data.loaded / data.total + '%';
+      break;
+    }
+    case 'ready':
+      state = 'ready';
+      status.textContent = `Lisp started in ${data.seconds.toFixed(1)} s`;
+      progress.hidden = true;
+      endSession();
+      pump();
+      break;
+    case 'done':
+      finish(`${((performance.now() - job.start) / 1000).toFixed(2)} s`);
+      state = 'ready';
+      status.textContent = 'Ready';
+      pump();
+      break;
+    // A timer has run, and may have entered the debugger.
+    case 'idle':
+      if (job) break;
+      endSession();
+      status.textContent = 'Ready';
+      pump();
+      break;
+    case 'build':
+      build = data.id;
+      $('build').textContent = `build ${build}`;
+      $('open').disabled = false;
+      break;
+    case 'image':
+      offerImage({ name: data.name, bytes: data.bytes, build });
+      fresh = true;
+      break;
+    case 'dead': stopped(data.reason, data.code); break;
+  }
+}
+
+function finish(note) {
+  clearTimeout(slow);
+  endSession();
+  if (job?.cell) job.cell.state.textContent = note;
+  job = null;
+}
+
+// CODE is the exit code if Lisp exited.
+function stopped(reason, code) {
+  if (fresh) {
+    const size = (saved.bytes.length / 1e6).toFixed(0);
+    write(`; Saved ${saved.name}, ${size} MB. Lisp has exited, as it does after saving an image.\n`);
+    showOutput();
+    out.append(...imageButtons());
+    repl.scrollTop = repl.scrollHeight;
+  } else {
+    const text = code === undefined ? `; Lisp stopped: ${reason}\n` : `; Lisp exited with code ${code}.\n`;
+    const className = code === 0 ? 'note' : 'err';
+    write(text, className);
+    if (job?.cell) append(text, className);
+    showOutput();
+  }
+  finish(fresh ? 'saved' : 'stopped');
+  for (const waiting of queue) if (waiting.cell) waiting.cell.state.textContent = '';
+  queue = [];
+  state = 'dead';
+  progress.hidden = true;
+  status.textContent = fresh ? 'Image saved. Lisp has exited.'
+                     : code !== undefined ? 'Lisp has exited. Restart Lisp for a new one.'
+                     : 'Lisp has stopped. Restart Lisp for a new one.';
+  fresh = false;
+  terminate();
+}
+
+// Stop the worker, and tell what Lisp has added to the page.
+function terminate() {
+  worker?.terminate();
+  dispatchEvent(new Event('lispended'));
+}
+
+function restart(image) {
+  terminate();
+  showOutput();
+  clearTimeout(slow);
+  endSession();
+  job = null;
+  queue = [];
+  for (const cell of document.querySelectorAll('.cell')) {
+    cell.querySelector('.result').replaceChildren();
+    cell.querySelector('.result').hidden = true;
+    cell.querySelector('.state').textContent = '';
+  }
+  // Remove what Lisp has added to the tour. A copy of the canvas has no handlers.
+  $('counter').replaceChildren();
+  $('squares').replaceWith($('squares').cloneNode());
+  $('squares').hidden = true;
+  append(image ? `\n; Starting Lisp from ${image.name}.\n`
+               : '\n; Restarted Lisp. Earlier definitions are gone.\n');
+  boot(image);
+}
+
+function pump() {
+  if (state !== 'ready' || !queue.length) return;
+  job = queue.shift();
+  state = 'busy';
+  job.start = performance.now();
+  if (job.cell) {
+    job.cell.result.replaceChildren();
+    job.cell.result.hidden = true;
+    job.cell.state.textContent = 'running';
+  } else {
+    append(`* ${job.text}\n`, 'in');
+  }
+  worker.postMessage({ type: 'eval', text: job.text });
+  slow = setTimeout(() => { status.textContent = 'Running. Restart Lisp stops it.'; }, 500);
+}
+
+function evaluate(text, cell) {
+  if (!text.trim()) return;
+  if (state === 'dead') {
+    if (cell) cell.state.textContent = status.textContent;
+    else append(`; ${status.textContent}\n`);
+    return;
+  }
+  if (cell) {
+    if (queue.some((j) => j.cell === cell) || job?.cell === cell) return;
+    cell.state.textContent = 'waiting';
+  }
+  queue.push({ text, cell });
+  pump();
+}
+
+// Return true if the parentheses, strings and comments in TEXT are complete.
+function balanced(text) {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') i++;
+    else if (c === ';') { while (i < text.length && text[i] !== '\n') i++; }
+    else if (c === '"') {
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === '\\') i++;
+      if (i >= text.length) return false;
+    } else if (c === '#' && text[i + 1] === '|') {
+      const end = text.indexOf('|#', i + 2);
+      if (end < 0) return false;
+      i = end + 1;
+    } else if (c === '(') depth++;
+    else if (c === ')') depth--;
+  }
+  return depth <= 0;
+}
+
+function fit(textarea) {
+  textarea.rows = textarea.value.split('\n').length;
+}
+
+function recall(index) {
+  if (pastIndex === past.length) draft = input.value;
+  pastIndex = index;
+  input.value = past[index] ?? draft;
+  fit(input);
+}
+
+input.addEventListener('input', () => fit(input));
+input.addEventListener('keydown', (event) => {
+  if (event.isComposing) return;
+  // Send any line if Lisp is reading, as it asks for the rest of a form.
+  if (event.key === 'Enter' && !event.shiftKey && (session || balanced(input.value))) {
+    event.preventDefault();
+    const text = input.value;
+    if (!session && !text.trim()) return;
+    if (text.trim() && text !== past.at(-1)) past.push(text);
+    pastIndex = past.length;
+    input.value = '';
+    fit(input);
+    if (session) type(text + '\n');
+    else evaluate(text);
+  } else if (event.key === 'd' && event.ctrlKey && asked && !input.value) {
+    event.preventDefault();
+    type('');
+  } else if (event.key === 'ArrowUp' && pastIndex > 0 &&
+             !input.value.slice(0, input.selectionStart).includes('\n')) {
+    event.preventDefault();
+    recall(pastIndex - 1);
+  } else if (event.key === 'ArrowDown' && pastIndex < past.length &&
+             !input.value.slice(input.selectionEnd).includes('\n')) {
+    event.preventDefault();
+    recall(pastIndex + 1);
+  }
+});
+$('form').addEventListener('submit', (event) => event.preventDefault());
+// Focus the prompt after a click anywhere in the transcript.
+repl.addEventListener('click', (event) => {
+  if (event.target !== input && getSelection().isCollapsed) input.focus({ preventScroll: true });
+});
+$('restart').addEventListener('click', () => restart());
+// The image buttons are added and removed with the transcript.
+document.addEventListener('click', async ({ target }) => {
+  if (target.matches('.resume')) {
+    // Close the tour if it covers the output of the program.
+    if (target.matches('.show') && getComputedStyle(tour).position === 'absolute') openTour(false);
+    restart(saved);
+  }
+  if (target.matches('.download')) {
+    target.disabled = true;
+    await download(saved);
+    target.disabled = false;
+  }
+});
+$('open').addEventListener('click', () => $('file').click());
+$('file').addEventListener('change', () => {
+  const [file] = $('file').files;
+  $('file').value = '';
+  if (file) openImage(file);
+});
+
+// Replace a <script type="text/x-lisp"> with a cell.
+function makeCell(source) {
+  const box = document.createElement('div');
+  box.className = 'cell';
+  const code = document.createElement('textarea');
+  code.value = source.textContent.trim();
+  code.spellcheck = false;
+  code.wrap = 'off';
+  code.setAttribute('autocapitalize', 'off');
+  code.setAttribute('aria-label', 'Lisp code, editable');
+  fit(code);
+  const bar = document.createElement('div');
+  bar.className = 'bar';
+  const run = document.createElement('button');
+  run.type = 'button';
+  run.textContent = 'Run';
+  const stateNote = document.createElement('span');
+  stateNote.className = 'state';
+  const result = document.createElement('pre');
+  result.className = 'result';
+  result.hidden = true;
+  const cell = { code, result, state: stateNote };
+  const go = () => evaluate(code.value, cell);
+  run.addEventListener('click', go);
+  code.addEventListener('input', () => fit(code));
+  code.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      go();
+    }
+  });
+  box.cell = cell;
+  run.title = 'Run (Ctrl or ⌘ + Enter)';
+  bar.append(run, stateNote);
+  box.append(code, bar, result);
+  source.replaceWith(box);
+}
+
+const sections = [...document.querySelectorAll('#lessons section')];
+let lesson = sections[0];
+
+function button(label, action) {
+  const element = document.createElement('button');
+  element.type = 'button';
+  element.textContent = label;
+  element.addEventListener('click', action);
+  return element;
+}
+
+// The URL has the open lesson, e.g. #tour/objects.
+function show(section) {
+  lesson = section;
+  for (const other of sections) other.hidden = other !== section;
+  for (const entry of $('contents').children) {
+    entry.setAttribute('aria-current', entry.dataset.lesson === section.id);
+  }
+  $('lessons').scrollTop = 0;
+  if (!tour.hidden) history.replaceState(null, '', `#tour/${section.id}`);
+}
+
+function openTour(open) {
+  tour.hidden = !open;
+  toggle.setAttribute('aria-expanded', open);
+  if (open) show(lesson);
+  else history.replaceState(null, '', location.pathname + location.search);
+}
+
+sections.forEach((section, i) => {
+  section.querySelectorAll('script[type="text/x-lisp"]').forEach(makeCell);
+  const heading = document.createElement('div');
+  heading.className = 'heading';
+  const title = document.createElement('h2');
+  title.textContent = section.dataset.title;
+  heading.append(title, button('Run all', () => {
+    for (const box of section.querySelectorAll('.cell')) evaluate(box.cell.code.value, box.cell);
+  }));
+  const pager = document.createElement('div');
+  pager.className = 'pager';
+  const previous = sections[i - 1], next = sections[i + 1];
+  pager.append(previous ? button(`← ${previous.dataset.title}`, () => show(previous)) : document.createElement('span'));
+  if (next) pager.append(button(`${next.dataset.title} →`, () => show(next)));
+  section.prepend(heading);
+  section.append(pager);
+  const entry = button(section.dataset.title, () => show(section));
+  entry.dataset.lesson = section.id;
+  $('contents').append(entry);
+});
+
+toggle.addEventListener('click', () => openTour(tour.hidden));
+
+function followAddress() {
+  const [, id] = location.hash.match(/^#tour(?:\/(\w+))?$/) || [];
+  if (location.hash.startsWith('#tour')) {
+    lesson = sections.find((s) => s.id === id) || lesson;
+    openTour(true);
+  }
+}
+addEventListener('hashchange', followAddress);
+
+show(lesson);
+followAddress();
+append('; Click Tour above for examples.\n');
+boot();
+input.focus();
+</script>
+</body>
+</html>
